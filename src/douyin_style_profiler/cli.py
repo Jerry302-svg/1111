@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
+from . import __version__
 from .analyzer import analyze_video_items
 from .collector import collect_profile_topn, load_video_items, save_douyin_login_state, save_video_items
 from .diagnostics import diagnostics_has_errors, format_diagnostics, run_diagnostics
@@ -35,6 +36,7 @@ def _build_llm_client(args: argparse.Namespace) -> LLMClient | None:
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(prog="douyin-style-profiler", description="对标账号风格分析工具")
+    parser.add_argument("--version", action="version", version=f"douyin-style-profiler {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     doctor = subparsers.add_parser("doctor", help="检查本机运行环境和常见配置")

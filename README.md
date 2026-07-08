@@ -63,6 +63,12 @@ cp .env.example .env
 PYTHONPATH=src python -m douyin_style_profiler --help
 ```
 
+查看当前工具版本：
+
+```bash
+python -m douyin_style_profiler --version
+```
+
 ## 配置 LLM
 
 LLM 的模型和 API key 由使用者自己提供，项目不内置任何 key，也不绑定某一个平台。

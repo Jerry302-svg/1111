@@ -206,3 +206,18 @@ def test_offline_quality_gate_accepts_honest_metadata_degradation():
 
     assert result["passed"] is True
     assert result["metrics"]["unsupported_speech_claims"] == 0
+
+
+def test_offline_quality_gate_rejects_llm_report_without_validated_observations():
+    from douyin_style_profiler.analyzer import analyze_video_items
+    from douyin_style_profiler.quality import evaluate_style_profile
+
+    profile = analyze_video_items([VideoItem(url="https://example.com/1", title="只有标题")])
+    data = profile.to_dict()
+    data["analysis_metadata"]["generator"] = "llm"
+
+    result = evaluate_style_profile(data)
+
+    assert result["passed"] is False
+    assert result["checks"]["llm_has_validated_observations"] is False
+    assert result["metrics"]["validated_observation_count"] == 0

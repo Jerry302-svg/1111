@@ -24,6 +24,8 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
     ]
     grounded = [item for item in observations if item.get("evidence") and item.get("claim")]
     grounded_rate = round(len(grounded) / len(observations), 3) if observations else 1.0
+    generator = (data.get("analysis_metadata") or {}).get("generator")
+    llm_has_validated_observations = generator != "llm" or bool(observations)
 
     unsupported_speech_claims = 0
     if data.get("analysis_mode") == "metadata_only":
@@ -35,6 +37,7 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
     checks = {
         "required_fields_complete": completeness == 1.0,
         "all_observations_grounded": grounded_rate == 1.0,
+        "llm_has_validated_observations": llm_has_validated_observations,
         "metadata_mode_is_honest": unsupported_speech_claims == 0,
     }
     return {
@@ -42,6 +45,7 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "checks": checks,
         "metrics": {
             "required_field_rate": completeness,
+            "validated_observation_count": len(observations),
             "grounded_observation_rate": grounded_rate,
             "unsupported_speech_claims": unsupported_speech_claims,
             "transcript_coverage": float(data.get("transcript_coverage") or 0.0),

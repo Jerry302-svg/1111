@@ -47,7 +47,8 @@ class ProjectPackagingTest(unittest.TestCase):
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
         self.assertIn('readme = "README.md"', pyproject)
-        self.assertIn('license = { text = "Apache-2.0" }', pyproject)
+        self.assertIn('license = "Apache-2.0"', pyproject)
+        self.assertIn('license-files = ["LICENSE"]', pyproject)
         self.assertIn("[project.optional-dependencies]", pyproject)
         self.assertIn('"pytest>=8.0.0"', pyproject)
         self.assertIn("[tool.pytest.ini_options]", pyproject)

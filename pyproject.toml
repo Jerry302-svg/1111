@@ -4,11 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "douyin-style-profiler"
-version = "0.1.0"
+version = "0.2.0"
 description = "Benchmark Douyin profile style analyzer"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Jerry302-svg" }]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -27,7 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0.0"]
+dev = ["pytest>=8.0.0", "ruff>=0.6.0", "build>=1.2.0"]
 
 [project.scripts]
 douyin-style-profiler = "douyin_style_profiler.cli:main"
@@ -38,3 +39,10 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

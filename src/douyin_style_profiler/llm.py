@@ -81,6 +81,17 @@ class LLMRequest:
     payload: Dict[str, Any]
 
 
+class LLMHTTPError(RuntimeError):
+    def __init__(self, status: int, detail: str, retry_after: float = 0.0):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+        self.retry_after = retry_after
+
+    @property
+    def retriable(self) -> bool:
+        return self.status == 429 or self.status >= 500
+
+
 class LLMClient:
     """Small multi-provider LLM client.
 
@@ -115,9 +126,17 @@ class LLMClient:
                 return self._post(req)
             except Exception as exc:
                 last_error = str(exc)
-                if attempt < 2:
-                    time.sleep(2 * (attempt + 1))
+                if attempt >= 2 or not self._is_retriable(exc):
+                    break
+                retry_after = exc.retry_after if isinstance(exc, LLMHTTPError) else 0.0
+                time.sleep(max(retry_after, 2 * (attempt + 1)))
         raise RuntimeError(f"LLM 调用失败：{last_error}")
+
+    @staticmethod
+    def _is_retriable(exc: Exception) -> bool:
+        if isinstance(exc, LLMHTTPError):
+            return exc.retriable
+        return isinstance(exc, (URLError, TimeoutError, OSError)) or "empty LLM content" in str(exc)
 
     def _build_request(
         self,
@@ -261,9 +280,14 @@ class LLMClient:
                 data = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")[:300]
-            raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+            retry_after_raw = exc.headers.get("Retry-After", "0") if exc.headers else "0"
+            try:
+                retry_after = float(retry_after_raw)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            raise LLMHTTPError(exc.code, detail, retry_after=retry_after) from exc
         except URLError as exc:
-            raise RuntimeError(str(exc)) from exc
+            raise exc
         content = self._extract_content(req.provider, data)
         if "</think>" in content:
             content = content.split("</think>")[-1].strip()

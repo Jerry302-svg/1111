@@ -1,6 +1,6 @@
 # Douyin Style Profiler
 
-对标账号风格分析工具。输入抖音博主主页分享链接，采集 Top10 高赞视频、下载视频、抽取音频、自动转写，再生成结构化风格档案。
+对标账号风格分析工具。输入抖音博主主页分享链接，均衡采集爆款、近期和典型视频，下载并转写音频，再生成带证据来源和质量提醒的结构化风格档案。
 
 这个项目默认面向会配置 Python 环境的 GitHub 用户。推荐使用 Python 3.10+，优先 Python 3.10 / 3.11 / 3.12。项目不内置 Python、浏览器运行时或虚拟环境；所有依赖都写在 `requirements.txt` 里。
 
@@ -11,7 +11,10 @@
 - 用 FunASR 自动转写音频，并做本地标点恢复和繁体转简体。
 - 根据转写稿生成 10 个风格模块。
 - 自动给分析样本打质量分，优先使用完整转写、文本更充分、互动信号更强的样本。
-- 生成样本证据、可信度和断点续跑 manifest，方便判断报告质量和失败恢复状态。
+- 区分完整转写、混合证据和仅标题/描述三种分析模式，证据不足时自动降级。
+- 先逐样本提取可逐字核对的证据，再聚合账号稳定模式；稀疏 JSON 会修复并重新校验。
+- 每完成一条转写就写入原子检查点，并用参数指纹阻止跨账号错误续跑。
+- 内置离线质量门禁，便于在更换模型或提示词后做回归测试。
 - 输出：
   - `profile_videos.json`
   - `transcripts.json`
@@ -167,6 +170,13 @@ python -m douyin_style_profiler run --profile-url "https://v.douyin.com/xxxx/" -
 主页链接 -> Top10 视频采集 -> 视频下载 -> 音频抽取 -> FunASR 转写 -> 风格分析 -> 输出报告
 ```
 
+默认 `--sample-strategy balanced` 会同时选择高互动、近期和典型样本。需要只研究爆款或近期内容时，可改成：
+
+```bash
+python -m douyin_style_profiler run --profile-url "https://v.douyin.com/xxxx/" --sample-strategy engagement --llm
+python -m douyin_style_profiler run --profile-url "https://v.douyin.com/xxxx/" --sample-strategy recent --llm
+```
+
 如果只想排查下载层：
 
 ```bash
@@ -213,7 +223,7 @@ python -m douyin_style_profiler run \
   --llm
 ```
 
-`--resume` 会优先复用已有成功转写；如果 `transcripts.json` 里有单条视频转写失败，但仍保留了音频路径，工具会只重试失败/缺失的条目。每次运行还会写入 `run_manifest.json`，记录采集、下载、转写的复用数、重试数和单条状态。
+`--resume` 会优先复用已有成功转写；如果 `transcripts.json` 里有单条视频转写失败，但仍保留了音频路径，工具会只重试失败/缺失的条目。转写每完成一条就会更新检查点。账号链接或 `top-n` 与上次不一致时，不会错误复用旧账号数据。每次运行还会写入 `run_manifest.json`，记录参数指纹、复用数、重试数和单条状态。
 
 也可以控制参与分析的样本数量和最短文本长度：
 
@@ -226,6 +236,18 @@ python -m douyin_style_profiler analyze \
 ```
 
 生成的 Markdown 报告会包含“样本明细”，展示每条样本的证据来源、质量分和可信度，方便确认哪些视频或标题真正进入了分析。
+
+报告顶部的“证据质量”会显示转写覆盖率和分析模式。没有成功转写时，工具只分析标题、选题包装和描述中明确出现的信息，不再推断真实口播句长、停顿或情绪曲线。
+
+## 质量回归
+
+生成报告后，可以运行完全离线的质量检查：
+
+```bash
+python -m douyin_style_profiler evaluate --input outputs/style_profile/style_profile.json
+```
+
+它会检查必填模块完整率、逐字证据有效率，以及仅标题模式下是否出现了无依据的口播判断。发布新版本或更换 LLM 时，建议用同一份脱敏输入连续运行三次；详细标准见 `evals/README.md`。
 
 ## 环境自检
 
@@ -274,6 +296,8 @@ outputs/                     运行输出目录
 pip install -e ".[dev]"
 python -m pytest -q
 python -m compileall -q src tests
+python -m ruff check src/douyin_style_profiler tests
+python -m build
 ```
 
 这些测试只覆盖本地逻辑、配置解析、报告生成和轻量流程编排，不会真实登录抖音、下载视频、安装浏览器运行时或下载 FunASR 模型。

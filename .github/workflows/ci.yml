@@ -25,7 +25,7 @@ jobs:
       - name: Install lightweight test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest aiohttp requests PyYAML opencc-python-reimplemented
+          python -m pip install pytest ruff build aiohttp requests PyYAML opencc-python-reimplemented
           python -m pip install -e . --no-deps
 
       - name: Run tests
@@ -33,3 +33,9 @@ jobs:
 
       - name: Compile sources
         run: python -m compileall -q src tests
+
+      - name: Lint maintained sources
+        run: python -m ruff check src/douyin_style_profiler tests
+
+      - name: Build distribution
+        run: python -m build

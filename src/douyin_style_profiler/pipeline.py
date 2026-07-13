@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -21,10 +22,12 @@ Transcriber = Callable[[Iterable[VideoItem]], List[VideoItem]]
 def write_transcripts(items: Iterable[VideoItem], path: str | Path) -> str:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    temp = target.with_suffix(f"{target.suffix}.tmp")
+    temp.write_text(
         json.dumps([item.to_dict() for item in items], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    temp.replace(target)
     return str(target)
 
 
@@ -36,6 +39,8 @@ def write_run_manifest(
     top_n: int,
     stages: Dict[str, Dict[str, Any]],
     items: Iterable[VideoItem],
+    parameters: Optional[Dict[str, Any]] = None,
+    status: str = "completed",
 ) -> str:
     target = Path(root) / "run_manifest.json"
     payload = {
@@ -43,11 +48,65 @@ def write_run_manifest(
         "nickname": nickname,
         "top_n": top_n,
         "created_at": datetime.now().isoformat(timespec="seconds"),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "status": status,
+        "parameters": parameters or {},
+        "parameter_hash": _parameter_hash(parameters or {}),
         "stages": stages,
         "items": [_manifest_item(item) for item in items],
     }
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = target.with_suffix(f"{target.suffix}.tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(target)
     return str(target)
+
+
+def _parameter_hash(parameters: Dict[str, Any]) -> str:
+    payload = json.dumps(parameters, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _pipeline_parameters(
+    *,
+    profile_url: str,
+    top_n: int,
+    download: bool,
+    transcribe: bool,
+    keep_video: bool,
+    max_concurrency: int,
+    sample_limit: int,
+    min_transcript_chars: int,
+    sample_strategy: str,
+) -> Dict[str, Any]:
+    return {
+        "profile_url": profile_url,
+        "top_n": int(top_n or 0),
+        "download": bool(download),
+        "transcribe": bool(transcribe),
+        "keep_video": bool(keep_video),
+        "max_concurrency": int(max_concurrency or 0),
+        "sample_limit": int(sample_limit or 0),
+        "min_transcript_chars": int(min_transcript_chars or 0),
+        "sample_strategy": sample_strategy,
+    }
+
+
+def _resume_manifest_matches(path: str | Path, parameters: Dict[str, Any]) -> bool:
+    manifest_path = Path(path)
+    if not manifest_path.exists():
+        return True
+    try:
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    previous_parameters = previous.get("parameters") or {
+        "profile_url": previous.get("profile_url"),
+        "top_n": previous.get("top_n"),
+    }
+    return (
+        str(previous_parameters.get("profile_url") or "").strip() == str(parameters.get("profile_url") or "").strip()
+        and int(previous_parameters.get("top_n") or 0) == int(parameters.get("top_n") or 0)
+    )
 
 
 def _manifest_item(item: VideoItem) -> Dict[str, Any]:
@@ -106,6 +165,7 @@ async def _default_full_collector(
     output_dir: str | Path,
     keep_video: bool,
     max_concurrency: int,
+    sample_strategy: str,
 ) -> Dict[str, object]:
     return await collect_and_download_profile(
         profile_url=profile_url,
@@ -114,6 +174,7 @@ async def _default_full_collector(
         storage_state_path=storage_state_path,
         keep_video=keep_video,
         max_concurrency=max_concurrency,
+        sample_strategy=sample_strategy,
     )
 
 
@@ -132,6 +193,7 @@ async def run_profile_pipeline(
     resume: bool = False,
     sample_limit: int = 0,
     min_transcript_chars: int = 0,
+    sample_strategy: str = "balanced",
     collector: Optional[Collector] = None,
     downloader: Optional[Downloader] = None,
     transcriber: Optional[Transcriber] = None,
@@ -143,8 +205,58 @@ async def run_profile_pipeline(
     profile_videos_path = str(root / "profile_videos.json")
     transcripts_path = str(root / "transcripts.json")
     stages: Dict[str, Dict[str, Any]] = {}
+    parameters = _pipeline_parameters(
+        profile_url=profile_url,
+        top_n=top_n,
+        download=download,
+        transcribe=transcribe,
+        keep_video=keep_video,
+        max_concurrency=max_concurrency,
+        sample_limit=sample_limit,
+        min_transcript_chars=min_transcript_chars,
+        sample_strategy=sample_strategy,
+    )
+    manifest_target = root / "run_manifest.json"
+    resume_allowed = resume and _resume_manifest_matches(manifest_target, parameters)
 
-    if resume and Path(transcripts_path).exists():
+    def checkpoint(current_items: Iterable[VideoItem], status: str = "running") -> str:
+        return write_run_manifest(
+            root=root,
+            profile_url=profile_url,
+            nickname=nickname,
+            top_n=top_n,
+            stages=stages,
+            items=current_items,
+            parameters=parameters,
+            status=status,
+        )
+
+    def transcribe_with_checkpoints(current_items: List[VideoItem], retry_items: Optional[List[VideoItem]] = None) -> List[VideoItem]:
+        targets = retry_items if retry_items is not None else current_items
+        if not targets:
+            return current_items
+        if transcriber is not None:
+            processed = transcriber(targets)
+            merged = _replace_items(current_items, processed) if retry_items is not None else list(processed)
+            write_transcripts(merged, root / "transcripts.json")
+            checkpoint(merged)
+            return merged
+
+        def on_progress(processed: List[VideoItem], total: int) -> None:
+            merged = _replace_items(current_items, processed) if retry_items is not None else [*processed, *current_items[len(processed):]]
+            write_transcripts(merged, root / "transcripts.json")
+            stages["transcribe"] = {
+                "status": "running",
+                "items": len(current_items),
+                "processed": len(processed),
+                "pending": max(0, total - len(processed)),
+            }
+            checkpoint(merged)
+
+        processed = transcribe_video_items(targets, progress_callback=on_progress)
+        return _replace_items(current_items, processed) if retry_items is not None else list(processed)
+
+    if resume_allowed and Path(transcripts_path).exists():
         transcript_items = load_video_items(transcripts_path)
         base_items = load_video_items(profile_videos_path) if Path(profile_videos_path).exists() else []
         items = _merge_resume_items(base_items, transcript_items)
@@ -153,9 +265,7 @@ async def run_profile_pipeline(
         retry_items = [item for item in items if transcribe and _needs_transcribe_retry(item)]
         reused = len(items) - len(retry_items)
         if retry_items:
-            active_transcriber = transcriber or transcribe_video_items
-            retried = active_transcriber(retry_items)
-            items = _replace_items(items, retried)
+            items = transcribe_with_checkpoints(items, retry_items)
             transcripts_path = write_transcripts(items, root / "transcripts.json")
         stages["collect"] = {"status": "reused", "items": len(items)}
         stages["download"] = {"status": "reused", "items": len(items)}
@@ -166,12 +276,11 @@ async def run_profile_pipeline(
             "retried": len(retry_items),
             "success": len([item for item in items if item.metadata.get("transcribe_status") == "success"]),
         }
-    elif resume and Path(profile_videos_path).exists():
+    elif resume_allowed and Path(profile_videos_path).exists():
         items = load_video_items(profile_videos_path)
         stages["collect"] = {"status": "reused", "items": len(items)}
         if transcribe:
-            active_transcriber = transcriber or transcribe_video_items
-            items = active_transcriber(items)
+            items = transcribe_with_checkpoints(items)
         stages["transcribe"] = {
             "status": "completed" if transcribe else "skipped",
             "items": len(items),
@@ -188,6 +297,7 @@ async def run_profile_pipeline(
             root,
             keep_video,
             max_concurrency,
+            sample_strategy,
         )
         if full_result.get("error"):
             raise RuntimeError(str(full_result["error"]))
@@ -203,8 +313,8 @@ async def run_profile_pipeline(
             "success": len([item for item in items if item.metadata.get("download_status") == "success"]),
         }
         if transcribe:
-            active_transcriber = transcriber or transcribe_video_items
-            items = active_transcriber(items)
+            checkpoint(items)
+            items = transcribe_with_checkpoints(items)
         stages["transcribe"] = {
             "status": "completed" if transcribe else "skipped",
             "items": len(items),
@@ -236,8 +346,8 @@ async def run_profile_pipeline(
 
         profile_videos_path = save_video_items(items, root / "profile_videos.json")
         if transcribe:
-            active_transcriber = transcriber or transcribe_video_items
-            items = active_transcriber(items)
+            checkpoint(items)
+            items = transcribe_with_checkpoints(items)
         stages["transcribe"] = {
             "status": "completed" if transcribe else "skipped",
             "items": len(items),
@@ -247,26 +357,22 @@ async def run_profile_pipeline(
         }
         transcripts_path = write_transcripts(items, root / "transcripts.json")
 
-    usable_items = [item for item in items if (item.transcript or "").strip()]
-    if not usable_items:
-        usable_items = items
     profile = analyze_video_items(
-        usable_items,
+        items,
         nickname=nickname,
         source_url=profile_url,
         llm_client=llm_client,
         sample_limit=sample_limit,
         min_transcript_chars=min_transcript_chars,
     )
+    stages["analyze"] = {
+        "status": "completed",
+        "analysis_mode": profile.analysis_mode,
+        "transcript_coverage": profile.transcript_coverage,
+        "warnings": len(profile.quality_warnings),
+    }
     outputs = write_outputs(profile, root)
-    manifest_path = write_run_manifest(
-        root=root,
-        profile_url=profile_url,
-        nickname=nickname,
-        top_n=top_n,
-        stages=stages,
-        items=items,
-    )
+    manifest_path = checkpoint(items, status="completed")
     return {
         "profile_videos": profile_videos_path,
         "transcripts": transcripts_path,

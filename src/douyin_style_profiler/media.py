@@ -57,7 +57,7 @@ def build_media_paths(output_dir: str | Path, video: VideoItem, index: int) -> M
     )
 
 
-def _resolve_ffmpeg_binary() -> str:
+def resolve_ffmpeg_binary() -> str:
     candidates = [
         os.environ.get("FFMPEG_BINARY", "").strip(),
         shutil.which("ffmpeg") or "",
@@ -72,6 +72,21 @@ def _resolve_ffmpeg_binary() -> str:
     return "ffmpeg"
 
 
+def configure_ffmpeg_environment() -> str:
+    """Expose the same ffmpeg binary to subprocesses used by FunASR."""
+    binary = resolve_ffmpeg_binary()
+    resolved = shutil.which(binary) or (binary if Path(binary).exists() else "")
+    if not resolved:
+        return binary
+    resolved_path = str(Path(resolved).resolve())
+    os.environ["FFMPEG_BINARY"] = resolved_path
+    binary_dir = str(Path(resolved_path).parent)
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    if binary_dir not in path_parts:
+        os.environ["PATH"] = os.pathsep.join([binary_dir, *path_parts])
+    return resolved_path
+
+
 def extract_audio(video_path: str | Path, audio_path: str | Path | None = None) -> Path:
     source = Path(video_path)
     if not source.exists():
@@ -80,7 +95,7 @@ def extract_audio(video_path: str | Path, audio_path: str | Path | None = None) 
     target.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
         [
-            _resolve_ffmpeg_binary(),
+            configure_ffmpeg_environment(),
             "-y",
             "-i",
             str(source),
@@ -303,7 +318,61 @@ async def download_video_file(
     return False
 
 
-async def fetch_user_posts_top10(profile_url: str, cookies: Dict[str, str], limit: int = 10) -> Dict[str, Any]:
+def select_profile_videos(items: Iterable[Dict[str, Any]], limit: int = 10, strategy: str = "balanced") -> List[Dict[str, Any]]:
+    """Select viral, recent and typical samples instead of overfitting to hits."""
+    candidates = [item for item in items if isinstance(item, dict)]
+    target = max(1, min(int(limit or 10), len(candidates))) if candidates else 0
+    if not target:
+        return []
+
+    def likes(item: Dict[str, Any]) -> int:
+        try:
+            return int((item.get("statistics") or {}).get("digg_count") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def created(item: Dict[str, Any]) -> int:
+        try:
+            return int(item.get("create_time") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    normalized = (strategy or "balanced").strip().lower()
+    popular = sorted(candidates, key=lambda item: (likes(item), created(item)), reverse=True)
+    if normalized == "engagement":
+        return popular[:target]
+    recent = sorted(candidates, key=lambda item: (created(item), likes(item)), reverse=True)
+    if normalized == "recent":
+        return recent[:target]
+
+    ranked_likes = sorted(likes(item) for item in candidates)
+    median = ranked_likes[len(ranked_likes) // 2]
+    typical = sorted(candidates, key=lambda item: (abs(likes(item) - median), -created(item)))
+    quotas = [max(1, (target + 2) // 3), max(1, target // 3), target]
+    selected: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for pool, quota in ((popular, quotas[0]), (recent, quotas[1]), (typical, quotas[2])):
+        added = 0
+        for item in pool:
+            key = str(item.get("aweme_id") or id(item))
+            if key in seen:
+                continue
+            selected.append(item)
+            seen.add(key)
+            added += 1
+            if len(selected) >= target or added >= quota:
+                break
+        if len(selected) >= target:
+            break
+    return selected[:target]
+
+
+async def fetch_user_posts_top10(
+    profile_url: str,
+    cookies: Dict[str, str],
+    limit: int = 10,
+    sample_strategy: str = "balanced",
+) -> Dict[str, Any]:
     from douyin.core.api_client import DouyinAPIClient
 
     expanded_url = expand_share_url(profile_url)
@@ -342,9 +411,9 @@ async def fetch_user_posts_top10(profile_url: str, cookies: Dict[str, str], limi
             page_count += 1
         if not all_items:
             return {"videos": [], "blogger": blogger, "error": "未获取到视频列表，Cookie 可能已过期或账号不可访问"}
-        all_items.sort(key=lambda item: item.get("statistics", {}).get("digg_count", 0) or 0, reverse=True)
+        selected_items = select_profile_videos(all_items, limit=limit, strategy=sample_strategy)
         videos = []
-        for item in all_items[: max(1, min(limit, 20))]:
+        for item in selected_items:
             aweme_id = str(item.get("aweme_id") or "")
             if not aweme_id:
                 continue
@@ -482,9 +551,15 @@ async def collect_and_download_profile(
     storage_state_path: str | Path = "runtime/douyin_storage_state.json",
     keep_video: bool = True,
     max_concurrency: int = 3,
+    sample_strategy: str = "balanced",
 ) -> Dict[str, Any]:
     cookies = load_cookies_from_storage_state(storage_state_path)
-    collect_result = await fetch_user_posts_top10(profile_url, cookies=cookies, limit=top_n)
+    collect_result = await fetch_user_posts_top10(
+        profile_url,
+        cookies=cookies,
+        limit=top_n,
+        sample_strategy=sample_strategy,
+    )
     if collect_result.get("error"):
         return {"items": [], "blogger": collect_result.get("blogger") or {}, "error": collect_result["error"]}
     items = []
@@ -523,6 +598,7 @@ def transcribe_audio(audio_path: str | Path) -> str:
         raise FileNotFoundError(f"音频文件不存在: {source}")
     if source.stat().st_size < 1024:
         raise ValueError(f"音频文件过小，可能损坏: {source}")
+    configure_ffmpeg_environment()
     try:
         from funasr import AutoModel
     except ImportError as exc:
@@ -547,10 +623,12 @@ def transcribe_audio(audio_path: str | Path) -> str:
 def transcribe_video_items(
     items: Iterable[VideoItem],
     transcribe_fn: Optional[Callable[[Path], str]] = None,
+    progress_callback: Optional[Callable[[List[VideoItem], int], None]] = None,
 ) -> List[VideoItem]:
     transcriber = transcribe_fn or transcribe_audio
     result: List[VideoItem] = []
-    for item in items:
+    item_list = list(items)
+    for item in item_list:
         audio_path = Path(str(item.metadata.get("audio_path") or ""))
         try:
             if not audio_path.exists():
@@ -562,4 +640,6 @@ def transcribe_video_items(
             item.metadata["transcribe_status"] = "failed"
             item.metadata["transcribe_error"] = str(exc)
         result.append(item)
+        if progress_callback is not None:
+            progress_callback(list(result), len(item_list))
     return result

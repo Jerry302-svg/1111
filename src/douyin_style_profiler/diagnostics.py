@@ -35,12 +35,13 @@ def run_diagnostics(
     source_env = env or os.environ
     version = python_version or sys.version_info[:3]
     finder = which or shutil.which
+    allow_bundled_ffmpeg = which is None
     runner = run_command or _run_command
     importer = import_module or importlib.import_module
 
     checks = [
         _check_python(version),
-        _check_ffmpeg(source_env, finder, runner),
+        _check_ffmpeg(source_env, finder, runner, allow_bundled=allow_bundled_ffmpeg),
         _check_storage_state(storage_state_path),
         _check_llm(source_env),
     ]
@@ -69,9 +70,21 @@ def _check_python(version: tuple[int, ...]) -> DiagnosticCheck:
     return DiagnosticCheck("python", "ok", f"当前 Python {major}.{minor}.{patch} 可用")
 
 
-def _check_ffmpeg(env: Mapping[str, str], which: ExecutableFinder, run_command: CommandRunner) -> DiagnosticCheck:
+def _check_ffmpeg(
+    env: Mapping[str, str],
+    which: ExecutableFinder,
+    run_command: CommandRunner,
+    *,
+    allow_bundled: bool = False,
+) -> DiagnosticCheck:
     configured = str(env.get("FFMPEG_BINARY") or "").strip()
     binary = configured or which("ffmpeg")
+    if not binary and allow_bundled:
+        from .media import resolve_ffmpeg_binary
+
+        candidate = resolve_ffmpeg_binary()
+        if candidate != "ffmpeg" and Path(candidate).exists():
+            binary = candidate
     if not binary:
         return DiagnosticCheck("ffmpeg", "error", "未找到 ffmpeg，请先安装并确保命令行可执行")
     if configured and not Path(configured).exists():

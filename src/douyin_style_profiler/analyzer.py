@@ -14,21 +14,70 @@ def analyze_style(
     source_url: str = "",
     llm_client: Optional[LLMClient] = None,
     samples: Optional[List[Dict[str, Any]]] = None,
+    evidence_samples: Optional[List[Dict[str, Any]]] = None,
+    analysis_mode: str = "full_transcript",
+    transcript_coverage: float = 1.0,
+    quality_warnings: Optional[List[str]] = None,
+    observation_limit: int = 8,
 ) -> StyleProfile:
     clean_transcripts = [text.strip() for text in transcripts if text and text.strip()]
     if not clean_transcripts:
         raise ValueError("至少需要一条转写文本才能生成风格分析")
     if llm_client:
-        prompt = build_style_prompt(clean_transcripts, nickname=nickname, source_url=source_url)
+        source_samples = evidence_samples or _transcripts_to_evidence_samples(clean_transcripts)
+        observations, observation_warnings = collect_sample_observations(
+            source_samples,
+            llm_client,
+            limit=observation_limit,
+        )
+        prompt = build_style_prompt(
+            clean_transcripts,
+            nickname=nickname,
+            source_url=source_url,
+            evidence_samples=source_samples,
+            observations=observations,
+            analysis_mode=analysis_mode,
+        )
         raw = llm_client.complete(prompt, temperature=0.2, max_tokens=5000)
-        return parse_llm_style_profile(
+        missing = style_profile_validation_errors(raw)
+        if missing:
+            repaired = llm_client.complete(
+                build_style_repair_prompt(raw, missing, analysis_mode=analysis_mode),
+                temperature=0.0,
+                max_tokens=5000,
+            )
+            repaired_missing = style_profile_validation_errors(repaired)
+            if repaired_missing:
+                raise ValueError(f"LLM 风格档案缺少必要内容：{', '.join(repaired_missing)}")
+            raw = repaired
+        profile = parse_llm_style_profile(
             raw,
             nickname=nickname,
             source_url=source_url,
             sample_count=len(clean_transcripts),
             samples=samples or [],
         )
-    return deterministic_style_profile(clean_transcripts, nickname=nickname, source_url=source_url, samples=samples or [])
+        return _attach_evidence_quality(
+            profile,
+            evidence_samples=source_samples,
+            observations=observations,
+            analysis_mode=analysis_mode,
+            transcript_coverage=transcript_coverage,
+            quality_warnings=[*(quality_warnings or []), *observation_warnings],
+            llm_client=llm_client,
+        )
+    profile = deterministic_style_profile(clean_transcripts, nickname=nickname, source_url=source_url, samples=samples or [])
+    if analysis_mode == "metadata_only":
+        _degrade_speech_only_sections(profile)
+    return _attach_evidence_quality(
+        profile,
+        evidence_samples=evidence_samples or _transcripts_to_evidence_samples(clean_transcripts),
+        observations=[],
+        analysis_mode=analysis_mode,
+        transcript_coverage=transcript_coverage,
+        quality_warnings=quality_warnings or [],
+        llm_client=None,
+    )
 
 
 def analyze_video_items(
@@ -44,12 +93,18 @@ def analyze_video_items(
         sample_limit=sample_limit,
         min_transcript_chars=min_transcript_chars,
     )
+    evidence_samples, analysis_mode, transcript_coverage = build_evidence_samples(selected)
+    quality_warnings = _analysis_quality_warnings(analysis_mode, transcript_coverage)
     return analyze_style(
         transcripts=[video.transcript or video.title for video in selected],
         nickname=nickname,
         source_url=source_url,
         llm_client=llm_client,
         samples=sample_metadata,
+        evidence_samples=evidence_samples,
+        analysis_mode=analysis_mode,
+        transcript_coverage=transcript_coverage,
+        quality_warnings=quality_warnings,
     )
 
 
@@ -75,6 +130,7 @@ def select_analysis_samples(
         samples.append(
             {
                 "index": index,
+                "sample_id": f"S{index}",
                 "title": video.title or f"样本 {index}",
                 "url": video.url,
                 "transcript_chars": len(text),
@@ -87,6 +143,128 @@ def select_analysis_samples(
             }
         )
     return selected, samples
+
+
+def build_evidence_samples(videos: Iterable[VideoItem]) -> tuple[List[Dict[str, Any]], str, float]:
+    """Build source-labeled excerpts so metadata can never masquerade as speech."""
+    items = list(videos)
+    evidence_samples: List[Dict[str, Any]] = []
+    transcript_count = 0
+    for index, video in enumerate(items, 1):
+        transcript = (video.transcript or "").strip()
+        source_type = "transcript" if transcript else "title_description"
+        if transcript:
+            transcript_count += 1
+        source_text = transcript or (video.title or "").strip()
+        evidence_samples.append(
+            {
+                "sample_id": f"S{index}",
+                "title": video.title,
+                "url": video.url,
+                "source_type": source_type,
+                "text": source_text,
+                "excerpt": _balanced_excerpt(source_text),
+            }
+        )
+    coverage = round(transcript_count / len(items), 3) if items else 0.0
+    if coverage == 1.0:
+        mode = "full_transcript"
+    elif coverage > 0:
+        mode = "mixed_evidence"
+    else:
+        mode = "metadata_only"
+    return evidence_samples, mode, coverage
+
+
+def _transcripts_to_evidence_samples(transcripts: Iterable[str]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "sample_id": f"S{index}",
+            "title": "",
+            "url": "",
+            "source_type": "transcript",
+            "text": text,
+            "excerpt": _balanced_excerpt(text),
+        }
+        for index, text in enumerate(transcripts, 1)
+    ]
+
+
+def _balanced_excerpt(text: str, limit: int = 1800) -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    head = int(limit * 0.62)
+    tail = limit - head
+    return f"{value[:head].rstrip()}\n[中段省略]\n{value[-tail:].lstrip()}"
+
+
+def _analysis_quality_warnings(analysis_mode: str, transcript_coverage: float) -> List[str]:
+    if analysis_mode == "metadata_only":
+        return ["当前没有成功转写，只能分析标题/描述；不能可靠判断真实口播句长、停顿、情绪曲线和实际 CTA。"]
+    if analysis_mode == "mixed_evidence":
+        return [f"只有 {transcript_coverage:.0%} 的样本具有转写；口播类结论只应参考有转写的样本。"]
+    return []
+
+
+def build_sample_observation_prompt(sample: Dict[str, Any]) -> List[Dict[str, str]]:
+    source_type = sample.get("source_type") or "title_description"
+    allowed = (
+        "可分析钩子、结构、句式、CTA 和情绪推进"
+        if source_type == "transcript"
+        else "只能分析标题钩子、选题包装和描述中明确出现的 CTA；禁止推断真实口播句长、停顿、语速或情绪曲线"
+    )
+    system = (
+        "你是逐样本证据提取器。只输出严格 JSON object。每条 evidence 必须逐字来自输入，"
+        "不得改写、拼接或补充原文。"
+    )
+    user = (
+        f"sample_id={sample.get('sample_id')}\n"
+        f"source_type={source_type}\n"
+        f"约束：{allowed}\n"
+        "输出格式：{\"sample_id\":\"S1\",\"observations\":["
+        "{\"dimension\":\"hook\",\"claim\":\"简短判断\",\"evidence\":\"原文短句\"}]}\n\n"
+        f"输入：\n{sample.get('excerpt') or ''}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def parse_sample_observation(raw_text: str, *, sample_id: str, source_text: str) -> Dict[str, Any]:
+    data = _extract_json(raw_text)
+    observations = data.get("observations") or []
+    valid: List[Dict[str, str]] = []
+    for item in observations if isinstance(observations, list) else []:
+        if not isinstance(item, dict):
+            continue
+        dimension = str(item.get("dimension") or "").strip()
+        claim = str(item.get("claim") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        if not dimension or not claim or not evidence or evidence not in source_text:
+            continue
+        valid.append({"dimension": dimension, "claim": claim, "evidence": evidence})
+    return {"sample_id": sample_id, "observations": valid}
+
+
+def collect_sample_observations(
+    evidence_samples: List[Dict[str, Any]],
+    llm_client: LLMClient,
+    *,
+    limit: int = 8,
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    observations: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for sample in evidence_samples[: max(1, int(limit or 8))]:
+        sample_id = str(sample.get("sample_id") or "")
+        try:
+            raw = llm_client.complete(build_sample_observation_prompt(sample), temperature=0.1, max_tokens=1000)
+            parsed = parse_sample_observation(raw, sample_id=sample_id, source_text=str(sample.get("text") or ""))
+            if parsed["observations"]:
+                observations.append(parsed)
+            else:
+                warnings.append(f"{sample_id} 未提取到可回溯的逐字证据。")
+        except Exception as exc:
+            warnings.append(f"{sample_id} 证据提取失败：{exc}")
+    return observations, warnings
 
 
 def _sample_quality_details(video: VideoItem) -> tuple[int, List[str]]:
@@ -133,18 +311,49 @@ def _sample_credibility(score: int, has_transcript: bool) -> str:
     return "低"
 
 
-def build_style_prompt(transcripts: List[str], nickname: str, source_url: str = "") -> List[Dict[str, str]]:
-    samples = "\n\n".join([f"【样本 {index + 1}】\n{text[:1800]}" for index, text in enumerate(transcripts[:20])])
+def build_style_prompt(
+    transcripts: List[str],
+    nickname: str,
+    source_url: str = "",
+    *,
+    evidence_samples: Optional[List[Dict[str, Any]]] = None,
+    observations: Optional[List[Dict[str, Any]]] = None,
+    analysis_mode: str = "full_transcript",
+) -> List[Dict[str, str]]:
+    source_samples = evidence_samples or _transcripts_to_evidence_samples(transcripts)
+    samples = json.dumps(
+        [
+            {
+                "sample_id": item.get("sample_id"),
+                "source_type": item.get("source_type"),
+                "title": item.get("title"),
+                "excerpt": item.get("excerpt"),
+            }
+            for item in source_samples[:20]
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+    observation_text = json.dumps(observations or [], ensure_ascii=False, indent=2)
     system = (
         "你是短视频对标账号风格分析专家。你只分析表达风格、结构、选题方式和用户心理，"
         "不要评价账号本人，不要复刻具体事实，不要输出营销废话。"
-        "输出必须是严格 JSON object，不要 markdown。"
+        "输出必须是严格 JSON object，不要 markdown。所有稳定模式都必须列出 evidence_sample_ids；"
+        "只把至少两个样本共同支持的模式称为稳定模式，单样本内容必须标为偶发现象。"
     )
+    if analysis_mode == "metadata_only":
+        system += (
+            "当前全部输入都是标题/描述，不是口播转写。禁止推断句长、停顿、语速、真实口头禅、"
+            "实际口播 CTA 或情绪曲线；对应字段必须明确写 evidence_status=insufficient。"
+        )
+    elif analysis_mode == "mixed_evidence":
+        system += "当前证据混合了转写和标题描述；口播结论只能引用 source_type=transcript 的样本。"
     user = f"""
 请基于以下对标账号视频转写，生成结构化风格档案。
 
 账号昵称：{nickname}
 账号链接：{source_url or "未提供"}
+分析模式：{analysis_mode}
 
 必须包含这些顶层字段：
 summary, hook, content_structure, expression_style, cta, topic_selection, overall_tone,
@@ -163,9 +372,36 @@ emotion_analysis, user_psychology, signature_mark, generation_tips
 - signature_mark: 标志性表达、常用句式、节奏标记。
 - generation_tips: 8-12 条可执行生成建议。
 
-转写样本：
+经过逐字校验的单样本观察：
+{observation_text}
+
+带来源类型的样本：
 {samples}
 """.strip()
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def style_profile_validation_errors(raw_text: str) -> List[str]:
+    try:
+        data = _extract_json(raw_text)
+    except ValueError:
+        return ["valid_json"]
+    required = ["summary", *STYLE_MODULE_KEYS]
+    return [key for key in required if not _has_value(data.get(key))]
+
+
+def build_style_repair_prompt(raw_text: str, missing: List[str], *, analysis_mode: str) -> List[Dict[str, str]]:
+    system = (
+        "你是严格的 JSON 修复器。只返回一个合法 JSON object，不要解释、markdown 或思考过程。"
+        "保留原有内容，并补齐缺失字段。不得创造输入中不存在的证据。"
+    )
+    if analysis_mode == "metadata_only":
+        system += " 对口播类字段用 evidence_status=insufficient 明确表示证据不足。"
+    user = (
+        f"缺失或无效字段：{', '.join(missing)}\n"
+        f"必须包含：summary, {', '.join(STYLE_MODULE_KEYS)}\n\n"
+        f"待修复输出：\n{raw_text[:14000]}"
+    )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -273,6 +509,55 @@ def deterministic_style_profile(
         ],
         samples=samples or [],
     )
+    profile.style_report = profile.to_dict()["style_report"]
+    return profile
+
+
+def _degrade_speech_only_sections(profile: StyleProfile) -> None:
+    insufficient = {
+        "evidence_status": "insufficient",
+        "reason": "只有标题/描述，没有成功转写，不能可靠判断真实口播表现。",
+    }
+    profile.expression_style = dict(insufficient)
+    profile.cta = dict(insufficient)
+    profile.emotion_analysis = dict(insufficient)
+    profile.signature_mark = dict(insufficient)
+    profile.summary = f"基于标题/描述的有限分析：{profile.summary}"
+    profile.style_report = profile.to_dict()["style_report"]
+
+
+def _attach_evidence_quality(
+    profile: StyleProfile,
+    *,
+    evidence_samples: List[Dict[str, Any]],
+    observations: List[Dict[str, Any]],
+    analysis_mode: str,
+    transcript_coverage: float,
+    quality_warnings: List[str],
+    llm_client: Optional[LLMClient],
+) -> StyleProfile:
+    observations_by_id = {item.get("sample_id"): item.get("observations") or [] for item in observations}
+    profile.analysis_mode = analysis_mode
+    profile.transcript_coverage = transcript_coverage
+    profile.quality_warnings = list(dict.fromkeys(warning for warning in quality_warnings if warning))
+    profile.evidence_index = [
+        {
+            "sample_id": item.get("sample_id"),
+            "source_type": item.get("source_type"),
+            "title": item.get("title"),
+            "url": item.get("url"),
+            "validated_observations": observations_by_id.get(item.get("sample_id"), []),
+        }
+        for item in evidence_samples
+    ]
+    metadata: Dict[str, Any] = {
+        "generator": "llm" if llm_client else "rules",
+        "observation_count": sum(len(item.get("observations") or []) for item in observations),
+    }
+    if llm_client is not None:
+        metadata["provider"] = llm_client.config.normalized_provider
+        metadata["model"] = llm_client.config.model
+    profile.analysis_metadata = metadata
     profile.style_report = profile.to_dict()["style_report"]
     return profile
 

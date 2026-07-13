@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from pathlib import Path
 
 from . import __version__
@@ -11,6 +12,7 @@ from .diagnostics import diagnostics_has_errors, format_diagnostics, run_diagnos
 from .llm import LLMClient, load_dotenv
 from .media import collect_and_download_profile, transcribe_video_items
 from .pipeline import run_profile_pipeline, write_transcripts
+from .quality import evaluate_style_profile
 from .reports import write_outputs
 
 
@@ -31,6 +33,14 @@ def _build_llm_client(args: argparse.Namespace) -> LLMClient | None:
         api_key=getattr(args, "llm_api_key", "") or "",
         base_url=getattr(args, "llm_base_url", "") or "",
     )
+
+
+def _require_environment(state_path: str, required_checks: set[str]) -> None:
+    checks = run_diagnostics(state_path, include_transcription="funasr" in required_checks)
+    blockers = [check for check in checks if check.name in required_checks and check.status != "ok"]
+    if blockers:
+        print(format_diagnostics(checks))
+        raise SystemExit("运行环境未就绪，请先按上面的 ERROR/WARN 提示处理。")
 
 
 def main() -> None:
@@ -62,6 +72,12 @@ def main() -> None:
     download.add_argument("--output-dir", default="outputs/profile_media", help="输出目录")
     download.add_argument("--keep-video", action="store_true", help="保留下载的视频文件；默认只保证音频用于转写")
     download.add_argument("--max-concurrency", type=int, default=3, help="下载并发数，最多 5")
+    download.add_argument(
+        "--sample-strategy",
+        choices=["balanced", "engagement", "recent"],
+        default="balanced",
+        help="样本策略：均衡/高互动/近期",
+    )
 
     transcribe = subparsers.add_parser("transcribe", help="自动转写已下载的音频")
     transcribe.add_argument("--input", required=True, help="download/collect 产生的 JSON")
@@ -75,6 +91,9 @@ def main() -> None:
     analyze.add_argument("--sample-limit", type=int, default=0, help="最多使用多少条样本参与分析，0 表示不限制")
     analyze.add_argument("--min-transcript-chars", type=int, default=0, help="只使用转写/标题长度不低于该值的样本")
     _add_llm_args(analyze)
+
+    evaluate = subparsers.add_parser("evaluate", help="对已生成的 style_profile.json 做离线质量检查")
+    evaluate.add_argument("--input", required=True, help="style_profile.json 路径")
 
     run = subparsers.add_parser("run", help="从主页链接采集并生成风格档案")
     run.add_argument("--profile-url", required=True, help="抖音博主主页分享链接")
@@ -90,6 +109,12 @@ def main() -> None:
     run.add_argument("--resume", action="store_true", help="优先复用输出目录中已有 profile_videos.json/transcripts.json")
     run.add_argument("--sample-limit", type=int, default=0, help="最多使用多少条样本参与分析，0 表示不限制")
     run.add_argument("--min-transcript-chars", type=int, default=0, help="只使用转写/标题长度不低于该值的样本")
+    run.add_argument(
+        "--sample-strategy",
+        choices=["balanced", "engagement", "recent"],
+        default="balanced",
+        help="样本策略：balanced 同时覆盖爆款、近期和典型视频",
+    )
 
     args = parser.parse_args()
     if args.command == "doctor":
@@ -115,6 +140,7 @@ def main() -> None:
         print(f"已保存 {len(items)} 条视频卡片：{path}")
         return
     if args.command == "download":
+        _require_environment(args.state, {"ffmpeg"})
         result = asyncio.run(
             collect_and_download_profile(
                 profile_url=args.profile_url,
@@ -123,6 +149,7 @@ def main() -> None:
                 storage_state_path=args.state,
                 keep_video=args.keep_video,
                 max_concurrency=args.max_concurrency,
+                sample_strategy=args.sample_strategy,
             )
         )
         if result.get("error"):
@@ -153,7 +180,16 @@ def main() -> None:
         outputs = write_outputs(profile, args.output_dir)
         _print_outputs(outputs)
         return
+    if args.command == "evaluate":
+        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        result = evaluate_style_profile(data)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["passed"]:
+            raise SystemExit(1)
+        return
     if args.command == "run":
+        if not args.metadata_only:
+            _require_environment(args.state, {"ffmpeg", "funasr"})
         llm_client = _build_llm_client(args)
         outputs = asyncio.run(
             run_profile_pipeline(
@@ -171,6 +207,7 @@ def main() -> None:
                 resume=args.resume,
                 sample_limit=args.sample_limit,
                 min_transcript_chars=args.min_transcript_chars,
+                sample_strategy=args.sample_strategy,
             )
         )
         _print_outputs(outputs)

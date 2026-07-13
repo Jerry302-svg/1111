@@ -47,6 +47,11 @@ class StyleProfile:
     signature_mark: Dict[str, Any] = field(default_factory=dict)
     generation_tips: List[str] = field(default_factory=list)
     samples: List[Dict[str, Any]] = field(default_factory=list)
+    evidence_index: List[Dict[str, Any]] = field(default_factory=list)
+    analysis_mode: str = "unknown"
+    transcript_coverage: float = 0.0
+    quality_warnings: List[str] = field(default_factory=list)
+    analysis_metadata: Dict[str, Any] = field(default_factory=dict)
     style_report: Dict[str, Any] = field(default_factory=dict)
     sample_count: int = 0
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))

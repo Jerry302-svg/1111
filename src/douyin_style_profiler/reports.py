@@ -29,7 +29,20 @@ def render_markdown_report(profile: StyleProfile) -> str:
         f"- 生成时间：{profile.created_at}",
         f"- 一句话总结：{profile.summary}",
         "",
+        "## 证据质量",
+        "",
+        f"- 分析模式：{profile.analysis_mode}",
+        f"- 转写覆盖率：{profile.transcript_coverage:.0%}",
+        f"- 生成方式：{profile.analysis_metadata.get('generator', 'unknown')}",
+        f"- 已校验逐字证据：{profile.analysis_metadata.get('observation_count', 0)} 条",
     ]
+    if profile.quality_warnings:
+        lines.append("- 质量提醒：")
+        for warning in profile.quality_warnings:
+            lines.append(f"  - {warning}")
+    else:
+        lines.append("- 质量提醒：当前样本证据完整。")
+    lines.append("")
     lines.extend(_render_quick_replication_checklist(profile))
     lines.append("")
     data = profile.to_dict()
@@ -56,6 +69,16 @@ def render_markdown_report(profile: StyleProfile) -> str:
             preview = sample.get("preview") or sample.get("transcript_preview") or ""
             if preview:
                 lines.append(f"  - 预览：{preview}")
+            sample_id = sample.get("sample_id") or f"S{sample.get('index', '')}"
+            evidence_entry = next(
+                (item for item in profile.evidence_index if item.get("sample_id") == sample_id),
+                {},
+            )
+            for observation in (evidence_entry.get("validated_observations") or [])[:4]:
+                lines.append(
+                    f"  - 已校验证据（{observation.get('dimension', 'pattern')}）："
+                    f"{observation.get('claim', '')} <- “{observation.get('evidence', '')}”"
+                )
         lines.append("")
     lines.extend([
         "## 可复制风格提示词",
@@ -67,6 +90,15 @@ def render_markdown_report(profile: StyleProfile) -> str:
 
 
 def render_style_prompt(profile: StyleProfile) -> str:
+    if profile.analysis_mode == "metadata_only":
+        return (
+            f"请只参考“{profile.nickname}”在标题和描述中可验证的内容包装方式：{profile.summary}\n"
+            "当前没有口播转写，不要模仿句长、停顿、口头禅、语速或情绪曲线。\n"
+            f"标题钩子：{_compact(profile.hook)}\n"
+            f"内容结构：{_compact(profile.content_structure)}\n"
+            f"选题方式：{_compact(profile.topic_selection)}\n"
+            f"生成建议：{'；'.join(profile.generation_tips[:8])}"
+        )
     return (
         f"请参考“{profile.nickname}”的表达风格：{profile.summary}\n"
         "只学习结构、节奏、钩子、口语密度和互动方式，不复制原文、事实、身份或具体案例。\n"

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .schemas import StyleProfile
+from .privacy import sanitize_profile_payload
 
 
 SECTION_TITLES = [
@@ -35,6 +36,7 @@ def render_markdown_report(profile: StyleProfile) -> str:
         f"- 转写覆盖率：{profile.transcript_coverage:.0%}",
         f"- 生成方式：{profile.analysis_metadata.get('generator', 'unknown')}",
         f"- 已校验逐字证据：{profile.analysis_metadata.get('observation_count', 0)} 条",
+        f"- 带时间戳样本：{sum(bool(item.get('timestamp_segment_count')) for item in profile.evidence_index)} 条",
     ]
     if profile.quality_warnings:
         lines.append("- 质量提醒：")
@@ -75,13 +77,25 @@ def render_markdown_report(profile: StyleProfile) -> str:
                 {},
             )
             for observation in (evidence_entry.get("validated_observations") or [])[:4]:
+                timestamp = _format_timestamp_range(observation.get("start_ms"), observation.get("end_ms"))
                 lines.append(
-                    f"  - 已校验证据（{observation.get('dimension', 'pattern')}）："
+                    f"  - 已校验证据{timestamp}（{observation.get('dimension', 'pattern')}）："
                     f"{observation.get('claim', '')} <- “{observation.get('evidence', '')}”"
                 )
         lines.append("")
+    lines.extend(["## 风格变化", ""])
+    lines.extend(_render_value(profile.style_evolution))
+    lines.append("")
+    lines.extend(["## 可复用脚本模板", ""])
+    for template in profile.script_templates:
+        lines.append(f"### {template.get('name', '模板')}")
+        lines.append("")
+        lines.append(f"- 开头：{template.get('hook', '')}")
+        lines.append(f"- 结构：{_compact(template.get('beats') or [])}")
+        lines.append(f"- 互动：{template.get('cta', '')}")
+        lines.append("")
     lines.extend([
-        "## 可复制风格提示词",
+        "## 原创迁移提示词",
         "",
         render_style_prompt(profile),
         "",
@@ -92,28 +106,31 @@ def render_markdown_report(profile: StyleProfile) -> str:
 def render_style_prompt(profile: StyleProfile) -> str:
     if profile.analysis_mode == "metadata_only":
         return (
-            f"请只参考“{profile.nickname}”在标题和描述中可验证的内容包装方式：{profile.summary}\n"
+            f"请只参考该样本集合在标题和描述中可验证的内容包装方式："
+            f"{_prompt_safe_text(profile.summary, profile.nickname)}\n"
             "当前没有口播转写，不要模仿句长、停顿、口头禅、语速或情绪曲线。\n"
-            f"标题钩子：{_compact(profile.hook)}\n"
-            f"内容结构：{_compact(profile.content_structure)}\n"
-            f"选题方式：{_compact(profile.topic_selection)}\n"
+            f"标题钩子：{_prompt_safe_text(_first_compact(profile.hook, ['common_patterns', 'pattern']), profile.nickname)}\n"
+            f"内容结构：{_prompt_safe_text(_first_compact(profile.content_structure, ['stable_patterns', 'pattern']), profile.nickname)}\n"
+            f"选题方式：{_prompt_safe_text(_first_compact(profile.topic_selection, ['stable_patterns', 'pattern']), profile.nickname)}\n"
             f"生成建议：{'；'.join(profile.generation_tips[:8])}"
         )
     return (
-        f"请参考“{profile.nickname}”的表达风格：{profile.summary}\n"
+        f"请参考该样本集合的结构特征：{_prompt_safe_text(profile.summary, profile.nickname)}\n"
         "只学习结构、节奏、钩子、口语密度和互动方式，不复制原文、事实、身份或具体案例。\n"
-        f"开头方式：{_compact(profile.hook)}\n"
-        f"内容结构：{_compact(profile.content_structure)}\n"
-        f"表达方式：{_compact(profile.expression_style)}\n"
-        f"互动引导：{_compact(profile.cta)}\n"
-        f"生成建议：{'；'.join(profile.generation_tips[:8])}"
+        "必须使用创作者自己的真实身份和原创措辞；出现姓名、昵称、口头禅或具体数字案例时重新表达。\n"
+        "涉及需要专业判断的高风险事实时，必须核验公开来源并经过对应领域审核。\n"
+        f"开头方式：{_prompt_safe_text(_first_compact(profile.hook, ['common_patterns', 'pattern', 'text']), profile.nickname)}\n"
+        f"内容结构：{_prompt_safe_text(_first_compact(profile.content_structure, ['stable_patterns', 'pattern', 'stages']), profile.nickname)}\n"
+        f"表达方式：{_prompt_safe_text(_first_compact(profile.expression_style, ['sentence_length', 'sentence', 'tone']), profile.nickname)}\n"
+        "互动引导：使用与内容相关的低风险互动，不收集聊天记录、流水、身份或其他个案材料，不承诺结果。\n"
+        f"生成建议：{'；'.join(_prompt_safe_text(item, profile.nickname) for item in profile.generation_tips[:8])}"
     )
 
 
 def _render_quick_replication_checklist(profile: StyleProfile) -> list[str]:
     tips = profile.generation_tips[:3]
     return [
-        "## 快速复刻清单",
+        "## 结构迁移清单",
         "",
         f"- **钩子**：{_first_compact(profile.hook, ['common_patterns', 'pattern', 'text', 'templates'])}",
         f"- **结构**：{_first_compact(profile.content_structure, ['pattern', 'type', 'rhythm', 'text', 'stages'])}",
@@ -123,7 +140,7 @@ def _render_quick_replication_checklist(profile: StyleProfile) -> list[str]:
     ]
 
 
-def write_outputs(profile: StyleProfile, output_dir: str | Path) -> Dict[str, str]:
+def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_export: bool = False) -> Dict[str, str]:
     import json
 
     target = Path(output_dir)
@@ -134,11 +151,32 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path) -> Dict[str, st
     profile_json.write_text(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     report_md.write_text(render_markdown_report(profile), encoding="utf-8")
     prompt_txt.write_text(render_style_prompt(profile), encoding="utf-8")
-    return {
+    outputs = {
         "style_profile": str(profile_json),
         "style_report": str(report_md),
         "style_prompt": str(prompt_txt),
     }
+    if redact_export:
+        safe_payload = sanitize_profile_payload(profile.to_dict())
+        safe_profile = StyleProfile(**safe_payload)
+        safe_json = target / "style_profile.share.json"
+        safe_report = target / "style_report.share.md"
+        safe_json.write_text(json.dumps(safe_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        safe_report.write_text(render_markdown_report(safe_profile), encoding="utf-8")
+        outputs["share_profile"] = str(safe_json)
+        outputs["share_report"] = str(safe_report)
+    return outputs
+
+
+def _format_timestamp_range(start_ms: Any, end_ms: Any) -> str:
+    if start_ms is None and end_ms is None:
+        return ""
+
+    def display(value: Any) -> str:
+        seconds = max(0, int(value or 0) // 1000)
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    return f" [{display(start_ms)}-{display(end_ms)}]"
 
 
 def _render_value(value: Any) -> list[str]:
@@ -233,3 +271,41 @@ def _short_text(value: Any, limit: int = 72) -> str:
     if len(text) <= limit:
         return text
     return text[:limit].rstrip() + "..."
+
+
+def _prompt_safe_text(value: Any, nickname: str) -> str:
+    import re
+
+    text = str(value or "")
+    if nickname:
+        text = text.replace(nickname, "该样本账号")
+    text = re.sub(r"(?:我是)?[\u4e00-\u9fff]{1,5}律师", "原创身份称谓", text)
+    text = re.sub(r"(['\"“]).{1,40}?(['\"”])", "【原创表达槽位】", text)
+    text = re.sub(r"e\.g\.[^)]{1,60}", "例子请自行原创", text, flags=re.IGNORECASE)
+    text = re.sub(r"evidence_sample_ids:[^；]+", "", text)
+    text = re.sub(r"（[^）]{1,100}）", "（示例需原创）", text)
+    text = re.sub(
+        r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百千万两零〇]+)(?:万|元|块|%|％)",
+        "【量化信息】",
+        text,
+    )
+    text = re.sub(
+        r"后台发资料型：[^；]+",
+        "低风险互动型：只邀请一般性、非敏感场景，不收集聊天记录、流水或身份材料",
+        text,
+    )
+    text = text.replace("聊天记录和流水", "非敏感的一般场景")
+    text = text.replace("私信提供", "避免收集")
+    text = text.replace("引导发资料到后台", "不收集敏感材料的互动")
+    text = text.replace("律师兜底", "专业边界")
+    text = text.replace("律师协助", "专业审核")
+    text = text.replace("私信引流", "低风险互动")
+    text = text.replace("大姐式", "直接且有陪伴感的")
+    text = text.replace("别怪姐说话难听", "【原创口语连接词】")
+    text = text.replace("你敢信", "【原创反问】")
+    text = text.replace("护身符", "可执行清单")
+    text = text.replace("可执行清单清单", "可执行清单")
+    text = text.replace("/【", "【").replace("】/", "】")
+    text = re.sub(r"(?:懵了吧|傻姑娘|砸锅卖铁|躲被窝里哭)(?:、)?", "", text)
+    text = re.sub(r"(?:【原创表达槽位】\s*){2,}", "【原创表达槽位】", text)
+    return text

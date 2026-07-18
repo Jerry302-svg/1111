@@ -14,6 +14,8 @@ from .media import collect_and_download_profile, transcribe_video_items
 from .pipeline import run_profile_pipeline, write_transcripts
 from .quality import evaluate_style_profile
 from .reports import write_outputs
+from .schemas import StyleProfile
+from .templates import audit_generated_script
 
 
 def _add_llm_args(parser: argparse.ArgumentParser) -> None:
@@ -90,10 +92,16 @@ def main() -> None:
     analyze.add_argument("--output-dir", default="outputs/style_profile", help="输出目录")
     analyze.add_argument("--sample-limit", type=int, default=0, help="最多使用多少条样本参与分析，0 表示不限制")
     analyze.add_argument("--min-transcript-chars", type=int, default=0, help="只使用转写/标题长度不低于该值的样本")
+    analyze.add_argument("--redact-export", action="store_true", help="额外生成隐藏账号、链接和联系方式的分享版报告")
     _add_llm_args(analyze)
 
     evaluate = subparsers.add_parser("evaluate", help="对已生成的 style_profile.json 做离线质量检查")
     evaluate.add_argument("--input", required=True, help="style_profile.json 路径")
+
+    audit_script = subparsers.add_parser("audit-script", help="检查仿写脚本是否符合风格约束并避免照抄")
+    audit_script.add_argument("--profile", required=True, help="style_profile.json 路径")
+    audit_script.add_argument("--script", required=True, help="待检查的纯文本脚本路径")
+    audit_script.add_argument("--source-transcripts", default="", help="可选 transcripts.json，用于检查与来源文本的相似度")
 
     run = subparsers.add_parser("run", help="从主页链接采集并生成风格档案")
     run.add_argument("--profile-url", required=True, help="抖音博主主页分享链接")
@@ -109,6 +117,7 @@ def main() -> None:
     run.add_argument("--resume", action="store_true", help="优先复用输出目录中已有 profile_videos.json/transcripts.json")
     run.add_argument("--sample-limit", type=int, default=0, help="最多使用多少条样本参与分析，0 表示不限制")
     run.add_argument("--min-transcript-chars", type=int, default=0, help="只使用转写/标题长度不低于该值的样本")
+    run.add_argument("--redact-export", action="store_true", help="额外生成隐藏账号、链接和联系方式的分享版报告")
     run.add_argument(
         "--sample-strategy",
         choices=["balanced", "engagement", "recent"],
@@ -177,12 +186,30 @@ def main() -> None:
             sample_limit=args.sample_limit,
             min_transcript_chars=args.min_transcript_chars,
         )
-        outputs = write_outputs(profile, args.output_dir)
+        outputs = write_outputs(profile, args.output_dir, redact_export=args.redact_export)
         _print_outputs(outputs)
         return
     if args.command == "evaluate":
         data = json.loads(Path(args.input).read_text(encoding="utf-8"))
         result = evaluate_style_profile(data)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["passed"]:
+            raise SystemExit(1)
+        return
+    if args.command == "audit-script":
+        profile = StyleProfile(**json.loads(Path(args.profile).read_text(encoding="utf-8")))
+        source_texts = []
+        if args.source_transcripts and Path(args.source_transcripts).exists():
+            source_texts = [
+                str(item.get("transcript") or item.get("title") or "")
+                for item in json.loads(Path(args.source_transcripts).read_text(encoding="utf-8"))
+                if isinstance(item, dict)
+            ]
+        result = audit_generated_script(
+            Path(args.script).read_text(encoding="utf-8"),
+            profile,
+            source_texts,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["passed"]:
             raise SystemExit(1)
@@ -208,6 +235,7 @@ def main() -> None:
                 sample_limit=args.sample_limit,
                 min_transcript_chars=args.min_transcript_chars,
                 sample_strategy=args.sample_strategy,
+                redact_export=args.redact_export,
             )
         )
         _print_outputs(outputs)

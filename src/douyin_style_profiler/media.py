@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import aiohttp
 
 from .cookies import load_cookies_from_storage_state
+from .media_features import extract_media_features
 from .schemas import VideoItem
 
 
@@ -429,6 +430,7 @@ async def fetch_user_posts_top10(
                     "collect_count": int(stats.get("collect_count", 0) or 0),
                     "comment_count": int(stats.get("comment_count", 0) or 0),
                     "share_count": int(stats.get("share_count", 0) or 0),
+                    "create_time": int(item.get("create_time") or 0),
                     "nickname": blogger["nickname"],
                     "sec_uid": sec_uid,
                     "raw_aweme_data": item,
@@ -462,6 +464,7 @@ async def download_single_video(
         if not ok:
             paths.video_path.unlink(missing_ok=True)
             return {"aweme_id": aweme_id, "video_path": "", "audio_path": "", "error": "下载视频失败"}
+        media_features = await asyncio.to_thread(extract_media_features, paths.video_path)
         try:
             audio_path = await extract_audio_async(paths.video_path, paths.audio_path)
         except Exception as exc:
@@ -473,6 +476,7 @@ async def download_single_video(
             "video_path": str(paths.video_path),
             "audio_path": str(audio_path),
             "desc": aweme_data.get("desc") or title,
+            "media_features": media_features,
             "error": None,
         }
 
@@ -578,6 +582,7 @@ async def collect_and_download_profile(
                     "share_count": video.get("share_count", 0),
                     "sec_uid": video.get("sec_uid", ""),
                     "nickname": video.get("nickname", ""),
+                    "create_time": video.get("create_time", 0),
                 },
             )
         )
@@ -591,7 +596,67 @@ async def collect_and_download_profile(
     return {"items": downloaded, "blogger": collect_result.get("blogger") or {}, "error": None}
 
 
-def transcribe_audio(audio_path: str | Path) -> str:
+def _timestamp_segments(payload: Dict[str, Any], processed_text: str) -> List[Dict[str, Any]]:
+    sentence_info = payload.get("sentence_info") or payload.get("sentences") or []
+    segments: List[Dict[str, Any]] = []
+    if isinstance(sentence_info, list):
+        for item in sentence_info:
+            if not isinstance(item, dict):
+                continue
+            text = postprocess_transcript(item.get("text") or item.get("sentence") or "")
+            if not text:
+                continue
+            timestamp = item.get("timestamp") or []
+            start_ms = item.get("start")
+            end_ms = item.get("end")
+            if start_ms is None and timestamp:
+                start_ms = timestamp[0][0]
+            if end_ms is None and timestamp:
+                end_ms = timestamp[-1][1]
+            segments.append(
+                {
+                    "text": text,
+                    "start_ms": int(start_ms or 0),
+                    "end_ms": int(end_ms or start_ms or 0),
+                }
+            )
+    timestamps = payload.get("timestamp") or []
+    if not segments and isinstance(timestamps, list) and timestamps and processed_text:
+        first = timestamps[0] if isinstance(timestamps[0], (list, tuple)) else []
+        last = timestamps[-1] if isinstance(timestamps[-1], (list, tuple)) else []
+        segments.append(
+            {
+                "text": processed_text,
+                "start_ms": int(first[0] if first else 0),
+                "end_ms": int(last[1] if len(last) > 1 else 0),
+            }
+        )
+    return segments
+
+
+def evaluate_transcript_quality(text: str, segments: Iterable[Dict[str, Any]] = ()) -> Dict[str, Any]:
+    clean = "".join(str(text or "").split())
+    visible = [char for char in clean if char.isalnum() or "\u4e00" <= char <= "\u9fff"]
+    suspicious = sum(char in {"�", "□"} for char in clean)
+    invalid_ratio = round(suspicious / len(clean), 3) if clean else 1.0
+    segment_list = list(segments)
+    warnings: List[str] = []
+    if len(visible) < 20:
+        warnings.append("转写文本过短，风格结论可信度有限。")
+    if invalid_ratio > 0.05:
+        warnings.append("转写中存在较多异常字符。")
+    if not segment_list:
+        warnings.append("ASR 未返回时间戳，报告只能引用样本级证据。")
+    return {
+        "status": "low" if len(visible) < 20 or invalid_ratio > 0.05 else "good",
+        "character_count": len(visible),
+        "segment_count": len(segment_list),
+        "invalid_character_ratio": invalid_ratio,
+        "warnings": warnings,
+    }
+
+
+def transcribe_audio_detailed(audio_path: str | Path) -> Dict[str, Any]:
     global _funasr_model
     source = Path(audio_path)
     if not source.exists():
@@ -602,7 +667,7 @@ def transcribe_audio(audio_path: str | Path) -> str:
     try:
         from funasr import AutoModel
     except ImportError as exc:
-        raise RuntimeError("未安装 FunASR，请先安装 requirements-transcribe.txt 或运行 bootstrap 脚本") from exc
+        raise RuntimeError('未安装 FunASR，请运行 pip install ".[asr]" 后重试') from exc
     if _funasr_model is None:
         from .model_cache import configure_modelscope_cache
 
@@ -616,16 +681,26 @@ def transcribe_audio(audio_path: str | Path) -> str:
     result = _funasr_model.generate(str(source), batch_size_s=300)
     if not isinstance(result, list) or not result:
         raise RuntimeError("FunASR 未返回有效转写结果")
-    raw_text = result[0].get("text", result[0]) if isinstance(result[0], dict) else result[0]
-    return postprocess_transcript(raw_text)
+    payload = result[0] if isinstance(result[0], dict) else {"text": result[0]}
+    text = postprocess_transcript(payload.get("text") or "")
+    segments = _timestamp_segments(payload, text)
+    return {
+        "text": text,
+        "segments": segments,
+        "quality": evaluate_transcript_quality(text, segments),
+    }
+
+
+def transcribe_audio(audio_path: str | Path) -> str:
+    return str(transcribe_audio_detailed(audio_path).get("text") or "")
 
 
 def transcribe_video_items(
     items: Iterable[VideoItem],
-    transcribe_fn: Optional[Callable[[Path], str]] = None,
+    transcribe_fn: Optional[Callable[[Path], Any]] = None,
     progress_callback: Optional[Callable[[List[VideoItem], int], None]] = None,
 ) -> List[VideoItem]:
-    transcriber = transcribe_fn or transcribe_audio
+    transcriber = transcribe_fn or transcribe_audio_detailed
     result: List[VideoItem] = []
     item_list = list(items)
     for item in item_list:
@@ -633,7 +708,18 @@ def transcribe_video_items(
         try:
             if not audio_path.exists():
                 raise FileNotFoundError(f"音频文件不存在: {audio_path}")
-            item.transcript = transcriber(audio_path)
+            transcribed = transcriber(audio_path)
+            if isinstance(transcribed, dict):
+                item.transcript = str(transcribed.get("text") or "")
+                item.metadata["transcript_segments"] = list(transcribed.get("segments") or [])
+                item.metadata["transcript_quality"] = dict(
+                    transcribed.get("quality") or evaluate_transcript_quality(item.transcript)
+                )
+            else:
+                item.transcript = str(transcribed or "")
+                item.metadata["transcript_quality"] = evaluate_transcript_quality(item.transcript)
+            if not item.transcript:
+                raise RuntimeError("ASR 未返回有效文本")
             item.metadata["transcribe_status"] = "success"
             item.metadata.pop("transcribe_error", None)
         except Exception as exc:

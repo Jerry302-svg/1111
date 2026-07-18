@@ -77,6 +77,7 @@ def _pipeline_parameters(
     sample_limit: int,
     min_transcript_chars: int,
     sample_strategy: str,
+    redact_export: bool,
 ) -> Dict[str, Any]:
     return {
         "profile_url": profile_url,
@@ -88,6 +89,7 @@ def _pipeline_parameters(
         "sample_limit": int(sample_limit or 0),
         "min_transcript_chars": int(min_transcript_chars or 0),
         "sample_strategy": sample_strategy,
+        "redact_export": bool(redact_export),
     }
 
 
@@ -194,6 +196,7 @@ async def run_profile_pipeline(
     sample_limit: int = 0,
     min_transcript_chars: int = 0,
     sample_strategy: str = "balanced",
+    redact_export: bool = False,
     collector: Optional[Collector] = None,
     downloader: Optional[Downloader] = None,
     transcriber: Optional[Transcriber] = None,
@@ -215,6 +218,7 @@ async def run_profile_pipeline(
         sample_limit=sample_limit,
         min_transcript_chars=min_transcript_chars,
         sample_strategy=sample_strategy,
+        redact_export=redact_export,
     )
     manifest_target = root / "run_manifest.json"
     resume_allowed = resume and _resume_manifest_matches(manifest_target, parameters)
@@ -370,8 +374,19 @@ async def run_profile_pipeline(
         "analysis_mode": profile.analysis_mode,
         "transcript_coverage": profile.transcript_coverage,
         "warnings": len(profile.quality_warnings),
+        "timestamped_samples": len(
+            [item for item in profile.evidence_index if item.get("timestamp_segment_count")]
+        ),
+        "media_feature_samples": len(
+            [
+                item
+                for item in profile.evidence_index
+                if (item.get("media_features") or {}).get("status") == "success"
+            ]
+        ),
+        "llm_metrics": profile.analysis_metadata.get("llm_metrics") or {},
     }
-    outputs = write_outputs(profile, root)
+    outputs = write_outputs(profile, root, redact_export=redact_export)
     manifest_path = checkpoint(items, status="completed")
     return {
         "profile_videos": profile_videos_path,

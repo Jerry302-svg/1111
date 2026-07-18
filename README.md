@@ -54,10 +54,21 @@ ffmpeg -version
 ```bash
 git clone <your-repo-url>
 cd douyin-style-profiler
-pip install -r requirements.txt
 pip install -e .
 python -m playwright install chromium
 cp .env.example .env
+```
+
+只分析现成 JSON 时，上面的轻量安装就够了。需要下载后自动转写，再安装 ASR 扩展：
+
+```bash
+pip install -e ".[asr]"
+```
+
+`requirements.txt` 仍保留为一次性安装全部运行依赖的兼容方式。
+
+```bash
+pip install -r requirements.txt
 ```
 
 如果你不想安装成可编辑包，也可以直接用：
@@ -238,6 +249,30 @@ python -m douyin_style_profiler analyze \
 生成的 Markdown 报告会包含“样本明细”，展示每条样本的证据来源、质量分和可信度，方便确认哪些视频或标题真正进入了分析。
 
 报告顶部的“证据质量”会显示转写覆盖率和分析模式。没有成功转写时，工具只分析标题、选题包装和描述中明确出现的信息，不再推断真实口播句长、停顿或情绪曲线。
+
+### 0.3 证据和报告增强
+
+完整流程会在删除临时视频前提取镜头切换、平均镜头长度、静音比例、分辨率和帧率。如果系统安装了 `tesseract`，还会抽帧估算字幕密度。FunASR 返回时间戳时，报告中的逐字证据会显示类似 `[00:12-00:18]` 的定位。
+
+额外生成可公开分享的脱敏版本：
+
+```bash
+python -m douyin_style_profiler run \
+  --profile-url "https://v.douyin.com/xxxx/" \
+  --redact-export \
+  --llm
+```
+
+检查一份仿写脚本是否符合结构并避免照抄来源：
+
+```bash
+python -m douyin_style_profiler audit-script \
+  --profile outputs/style_profile/style_profile.json \
+  --script draft.txt \
+  --source-transcripts outputs/style_profile/transcripts.json
+```
+
+`run_manifest.json` 会记录媒体特征覆盖率、时间戳覆盖率、模型耗时、重试次数、token 用量和请求指纹；请求指纹是哈希值，不保存 API Key 或完整提示词。
 
 ## 质量回归
 

@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-07-18
+
+### Added
+
+- Timestamped FunASR segments, transcript-quality metrics, and claim-level time references.
+- Automatic scene, silence, frame-rate, resolution, and optional subtitle OCR features.
+- Early/recent/high-engagement style comparison and reusable script structures.
+- `audit-script` copying and structure checks plus optional share-safe redacted exports.
+- LLM latency, retry, token-usage, and prompt-fingerprint observability.
+- Recorded protocol contracts, optional live canary checks, CodeQL, and Dependabot.
+
+### Changed
+
+- Sample quality now rewards timestamped and multimodal evidence and down-weights weak transcripts.
+- Heavy FunASR and ModelScope packages moved to the optional `asr` install extra.
+
 ## [0.2.0] - 2026-07-13
 
 ### Added

@@ -52,6 +52,9 @@ class StyleProfile:
     transcript_coverage: float = 0.0
     quality_warnings: List[str] = field(default_factory=list)
     analysis_metadata: Dict[str, Any] = field(default_factory=dict)
+    style_evolution: Dict[str, Any] = field(default_factory=dict)
+    script_templates: List[Dict[str, Any]] = field(default_factory=list)
+    template_audit: Dict[str, Any] = field(default_factory=dict)
     style_report: Dict[str, Any] = field(default_factory=dict)
     sample_count: int = 0
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))

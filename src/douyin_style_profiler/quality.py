@@ -26,8 +26,29 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
     grounded_rate = round(len(grounded) / len(observations), 3) if observations else 1.0
     generator = (data.get("analysis_metadata") or {}).get("generator")
     llm_has_validated_observations = generator != "llm" or bool(observations)
+    timestamped_observations = [
+        item for item in observations if item.get("start_ms") is not None and item.get("end_ms") is not None
+    ]
+    media_feature_samples = [
+        item
+        for item in evidence_index
+        if isinstance(item, dict) and (item.get("media_features") or {}).get("status") == "success"
+    ]
 
     unsupported_speech_claims = 0
+    identity_copy_tips = [
+        tip
+        for tip in (data.get("generation_tips") or [])
+        if any(marker in str(tip) for marker in ("自称固定", "称呼对方为", "复刻原句", "照搬"))
+    ]
+    unsafe_generation_tips = [
+        tip
+        for tip in (data.get("generation_tips") or [])
+        if any(
+            marker in str(tip)
+            for marker in ("后台发资料", "聊天记录和流水", "数据必须具象", "口语词密度", "电话号码")
+        )
+    ]
     if data.get("analysis_mode") == "metadata_only":
         for key in SPEECH_ONLY_KEYS:
             value = data.get(key) or {}
@@ -39,6 +60,9 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "all_observations_grounded": grounded_rate == 1.0,
         "llm_has_validated_observations": llm_has_validated_observations,
         "metadata_mode_is_honest": unsupported_speech_claims == 0,
+        "script_templates_available": bool(data.get("script_templates")),
+        "generation_tips_avoid_identity_copying": not identity_copy_tips,
+        "generation_tips_avoid_sensitive_collection": not unsafe_generation_tips,
     }
     return {
         "passed": all(checks.values()),
@@ -49,6 +73,11 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
             "grounded_observation_rate": grounded_rate,
             "unsupported_speech_claims": unsupported_speech_claims,
             "transcript_coverage": float(data.get("transcript_coverage") or 0.0),
+            "timestamped_observation_count": len(timestamped_observations),
+            "media_feature_sample_count": len(media_feature_samples),
+            "style_evolution_status": (data.get("style_evolution") or {}).get("status", "unknown"),
+            "identity_copy_tip_count": len(identity_copy_tips),
+            "unsafe_generation_tip_count": len(unsafe_generation_tips),
         },
     }
 

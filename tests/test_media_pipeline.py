@@ -65,6 +65,23 @@ class MediaPipelineTest(unittest.TestCase):
             self.assertIn("sessionid", content)
             self.assertNotIn("example.com", content)
 
+    def test_cookie_loader_accepts_utf8_bom_from_windows_exports(self):
+        from douyin_style_profiler.cookies import load_cookies_from_storage_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "storage_state.json"
+            state_path.write_text(
+                json.dumps(
+                    {"cookies": [{"name": "sessionid", "value": "abc", "domain": ".douyin.com"}]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8-sig",
+            )
+
+            cookies = load_cookies_from_storage_state(state_path)
+
+            self.assertEqual(cookies["sessionid"], "abc")
+
     def test_transcribe_video_items_updates_transcript_and_keeps_metadata(self):
         from douyin_style_profiler.media import transcribe_video_items
 

@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from .llm import LLMClient
 from .schemas import STYLE_MODULE_KEYS, StyleProfile, VideoItem
+from .templates import build_script_templates
 
 
 def analyze_style(
@@ -48,8 +49,28 @@ def analyze_style(
             )
             repaired_missing = style_profile_validation_errors(repaired)
             if repaired_missing:
-                raise ValueError(f"LLM 风格档案缺少必要内容：{', '.join(repaired_missing)}")
-            raw = repaired
+                regenerated = llm_client.complete(
+                    prompt,
+                    temperature=0.0,
+                    max_tokens=6500,
+                )
+                regenerated_missing = style_profile_validation_errors(regenerated)
+                if regenerated_missing:
+                    regenerated = llm_client.complete(
+                        build_style_repair_prompt(
+                            regenerated,
+                            regenerated_missing,
+                            analysis_mode=analysis_mode,
+                        ),
+                        temperature=0.0,
+                        max_tokens=6500,
+                    )
+                    regenerated_missing = style_profile_validation_errors(regenerated)
+                if regenerated_missing:
+                    raise ValueError(f"LLM 风格档案缺少必要内容：{', '.join(regenerated_missing)}")
+                raw = regenerated
+            else:
+                raw = repaired
         profile = parse_llm_style_profile(
             raw,
             nickname=nickname,
@@ -95,6 +116,20 @@ def analyze_video_items(
     )
     evidence_samples, analysis_mode, transcript_coverage = build_evidence_samples(selected)
     quality_warnings = _analysis_quality_warnings(analysis_mode, transcript_coverage)
+    low_quality = [
+        item
+        for item in selected
+        if (item.metadata.get("transcript_quality") or {}).get("status") == "low"
+    ]
+    missing_timestamps = [
+        item
+        for item in selected
+        if item.transcript and not (item.metadata.get("transcript_segments") or [])
+    ]
+    if low_quality:
+        quality_warnings.append(f"{len(low_quality)} 条转写被标记为低质量，相关结论应降低权重。")
+    if missing_timestamps:
+        quality_warnings.append(f"{len(missing_timestamps)} 条转写没有时间戳，只能回溯到视频级。")
     return analyze_style(
         transcripts=[video.transcript or video.title for video in selected],
         nickname=nickname,
@@ -140,6 +175,14 @@ def select_analysis_samples(
                 "quality_notes": quality_notes,
                 "credibility": _sample_credibility(quality_score, bool(transcript)),
                 "evidence_source": "完整转写" if transcript else "标题/描述",
+                "create_time": int(
+                    video.metadata.get("create_time")
+                    or (video.metadata.get("raw_aweme_data") or {}).get("create_time")
+                    or 0
+                ),
+                "like_count": int(video.like_count or video.metadata.get("digg_count") or 0),
+                "transcript_quality": video.metadata.get("transcript_quality") or {},
+                "media_features": video.metadata.get("media_features") or {},
             }
         )
     return selected, samples
@@ -164,6 +207,15 @@ def build_evidence_samples(videos: Iterable[VideoItem]) -> tuple[List[Dict[str, 
                 "source_type": source_type,
                 "text": source_text,
                 "excerpt": _balanced_excerpt(source_text),
+                "segments": list(video.metadata.get("transcript_segments") or []),
+                "transcript_quality": dict(video.metadata.get("transcript_quality") or {}),
+                "media_features": dict(video.metadata.get("media_features") or {}),
+                "create_time": int(
+                    video.metadata.get("create_time")
+                    or (video.metadata.get("raw_aweme_data") or {}).get("create_time")
+                    or 0
+                ),
+                "like_count": int(video.like_count or video.metadata.get("digg_count") or 0),
             }
         )
     coverage = round(transcript_count / len(items), 3) if items else 0.0
@@ -207,6 +259,18 @@ def _analysis_quality_warnings(analysis_mode: str, transcript_coverage: float) -
     return []
 
 
+def _timed_excerpt(sample: Dict[str, Any], limit: int = 12) -> str:
+    segments = sample.get("segments") or []
+    if not segments:
+        return "[无时间戳]"
+    lines = []
+    for segment in segments[:limit]:
+        start = int(segment.get("start_ms") or 0) / 1000
+        end = int(segment.get("end_ms") or 0) / 1000
+        lines.append(f"[{start:.1f}s-{end:.1f}s] {str(segment.get('text') or '').strip()}")
+    return "\n".join(lines)
+
+
 def build_sample_observation_prompt(sample: Dict[str, Any]) -> List[Dict[str, str]]:
     source_type = sample.get("source_type") or "title_description"
     allowed = (
@@ -224,12 +288,20 @@ def build_sample_observation_prompt(sample: Dict[str, Any]) -> List[Dict[str, st
         f"约束：{allowed}\n"
         "输出格式：{\"sample_id\":\"S1\",\"observations\":["
         "{\"dimension\":\"hook\",\"claim\":\"简短判断\",\"evidence\":\"原文短句\"}]}\n\n"
+        f"媒体特征：{json.dumps(sample.get('media_features') or {}, ensure_ascii=False)}\n"
+        f"带时间戳转写：\n{_timed_excerpt(sample)}\n\n"
         f"输入：\n{sample.get('excerpt') or ''}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def parse_sample_observation(raw_text: str, *, sample_id: str, source_text: str) -> Dict[str, Any]:
+def parse_sample_observation(
+    raw_text: str,
+    *,
+    sample_id: str,
+    source_text: str,
+    segments: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     data = _extract_json(raw_text)
     observations = data.get("observations") or []
     valid: List[Dict[str, str]] = []
@@ -241,7 +313,19 @@ def parse_sample_observation(raw_text: str, *, sample_id: str, source_text: str)
         evidence = str(item.get("evidence") or "").strip()
         if not dimension or not claim or not evidence or evidence not in source_text:
             continue
-        valid.append({"dimension": dimension, "claim": claim, "evidence": evidence})
+        located = next(
+            (
+                segment
+                for segment in (segments or [])
+                if evidence in str(segment.get("text") or "")
+            ),
+            {},
+        )
+        observation = {"dimension": dimension, "claim": claim, "evidence": evidence}
+        if located:
+            observation["start_ms"] = located.get("start_ms")
+            observation["end_ms"] = located.get("end_ms")
+        valid.append(observation)
     return {"sample_id": sample_id, "observations": valid}
 
 
@@ -257,7 +341,12 @@ def collect_sample_observations(
         sample_id = str(sample.get("sample_id") or "")
         try:
             raw = llm_client.complete(build_sample_observation_prompt(sample), temperature=0.1, max_tokens=1000)
-            parsed = parse_sample_observation(raw, sample_id=sample_id, source_text=str(sample.get("text") or ""))
+            parsed = parse_sample_observation(
+                raw,
+                sample_id=sample_id,
+                source_text=str(sample.get("text") or ""),
+                segments=list(sample.get("segments") or []),
+            )
             if parsed["observations"]:
                 observations.append(parsed)
             else:
@@ -280,6 +369,13 @@ def _sample_quality_details(video: VideoItem) -> tuple[int, List[str]]:
     if transcript:
         score += 80
         notes.append("完整转写")
+        quality_status = (metadata.get("transcript_quality") or {}).get("status")
+        if quality_status == "low":
+            score -= 28
+            notes.append("转写质量偏低")
+        elif metadata.get("transcript_segments"):
+            score += 8
+            notes.append("带时间戳")
     else:
         score += 20
         notes.append("标题/描述")
@@ -294,6 +390,9 @@ def _sample_quality_details(video: VideoItem) -> tuple[int, List[str]]:
     if comment_count:
         score += min(comment_count, 300) // 10
         notes.append("评论互动较高")
+    if (metadata.get("media_features") or {}).get("status") == "success":
+        score += 8
+        notes.append("含媒体特征")
     return max(0, int(score)), notes
 
 
@@ -328,6 +427,9 @@ def build_style_prompt(
                 "source_type": item.get("source_type"),
                 "title": item.get("title"),
                 "excerpt": item.get("excerpt"),
+                "timed_excerpt": _timed_excerpt(item, limit=8),
+                "media_features": item.get("media_features") or {},
+                "transcript_quality": item.get("transcript_quality") or {},
             }
             for item in source_samples[:20]
         ],
@@ -349,7 +451,7 @@ def build_style_prompt(
     elif analysis_mode == "mixed_evidence":
         system += "当前证据混合了转写和标题描述；口播结论只能引用 source_type=transcript 的样本。"
     user = f"""
-请基于以下对标账号视频转写，生成结构化风格档案。
+请基于以下对标账号视频转写和媒体特征，生成结构化风格档案。
 
 账号昵称：{nickname}
 账号链接：{source_url or "未提供"}
@@ -370,6 +472,7 @@ emotion_analysis, user_psychology, signature_mark, generation_tips
 - emotion_analysis: 情绪曲线。
 - user_psychology: 目标用户心理。
 - signature_mark: 标志性表达、常用句式、节奏标记。
+- 如媒体特征可用，请把镜头节奏、静音比例和字幕密度写入对应字段；不可用时明确证据不足。
 - generation_tips: 8-12 条可执行生成建议。
 
 经过逐字校验的单样本观察：
@@ -526,6 +629,96 @@ def _degrade_speech_only_sections(profile: StyleProfile) -> None:
     profile.style_report = profile.to_dict()["style_report"]
 
 
+def _cohort_metrics(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not samples:
+        return {"sample_count": 0}
+    transcript_lengths = [len(str(item.get("text") or "")) for item in samples]
+    media = [item.get("media_features") or {} for item in samples]
+    shot_values = [float(item.get("average_shot_seconds") or 0.0) for item in media if item.get("status") == "success"]
+    silence_values = [float(item.get("silence_ratio") or 0.0) for item in media if item.get("status") == "success"]
+    return {
+        "sample_count": len(samples),
+        "average_transcript_chars": round(sum(transcript_lengths) / len(transcript_lengths), 1),
+        "average_shot_seconds": round(sum(shot_values) / len(shot_values), 2) if shot_values else None,
+        "average_silence_ratio": round(sum(silence_values) / len(silence_values), 3) if silence_values else None,
+        "average_like_count": round(sum(int(item.get("like_count") or 0) for item in samples) / len(samples), 1),
+    }
+
+
+def build_style_evolution(evidence_samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    dated = [item for item in evidence_samples if int(item.get("create_time") or 0) > 0]
+    if len(dated) < 4:
+        return {
+            "status": "insufficient",
+            "reason": "至少需要 4 条带发布时间的样本才能区分早期与近期风格。",
+            "sample_count": len(dated),
+        }
+    ordered = sorted(dated, key=lambda item: int(item.get("create_time") or 0))
+    split = max(2, len(ordered) // 2)
+    early = _cohort_metrics(ordered[:split])
+    recent = _cohort_metrics(ordered[-split:])
+    popular = _cohort_metrics(sorted(dated, key=lambda item: int(item.get("like_count") or 0), reverse=True)[:split])
+    changes: List[str] = []
+    early_chars = float(early.get("average_transcript_chars") or 0.0)
+    recent_chars = float(recent.get("average_transcript_chars") or 0.0)
+    if early_chars and abs(recent_chars - early_chars) / early_chars >= 0.2:
+        direction = "更长" if recent_chars > early_chars else "更短"
+        changes.append(f"近期样本转写长度明显{direction}。")
+    early_shot = float(early.get("average_shot_seconds") or 0.0)
+    recent_shot = float(recent.get("average_shot_seconds") or 0.0)
+    if early_shot and abs(recent_shot - early_shot) / early_shot >= 0.15:
+        direction = "更慢" if recent_shot > early_shot else "更快"
+        changes.append(f"近期镜头切换节奏{direction}。")
+    return {
+        "status": "available",
+        "method": "按发布时间对半比较，并单列高互动样本；这是描述性变化，不代表因果。",
+        "early": early,
+        "recent": recent,
+        "high_engagement": popular,
+        "observed_changes": changes or ["当前未发现超过阈值的明显量化变化。"],
+    }
+
+
+def sanitize_generation_tips(tips: Iterable[str], nickname: str) -> List[str]:
+    safe: List[str] = ["只迁移结构和节奏，使用自己的姓名、身份、案例和原创措辞。"]
+    blocked_markers = ("自称固定", "称呼对方为", "照搬", "复刻原句", "冒充")
+    identity_pattern = re.compile(r"(?:我是)?[\u4e00-\u9fff]{1,5}律师")
+    for tip in tips:
+        text = str(tip or "").strip()
+        if not text:
+            continue
+        if nickname and nickname in text:
+            continue
+        if any(marker in text for marker in blocked_markers) or identity_pattern.search(text):
+            replacement = "建立与自身真实资质一致的原创称谓，不使用对标账号的人名、昵称或身份声明。"
+            if replacement not in safe:
+                safe.append(replacement)
+            continue
+        if any(marker in text for marker in ("受理率", "回复率", "数据必须具象")):
+            replacement = "比例、金额和结果数据必须有可核验来源；没有来源时不用具体数字。"
+            if replacement not in safe:
+                safe.append(replacement)
+            continue
+        if any(marker in text for marker in ("后台发资料", "聊天记录和流水", "私信提供")):
+            replacement = "互动只邀请用户描述非敏感的一般场景，不收集聊天记录、流水或身份材料。"
+            if replacement not in safe:
+                safe.append(replacement)
+            continue
+        if any(marker in text for marker in ("口语词密度", "反复使用", "固定使用")):
+            replacement = "使用符合自身语气的原创口语连接词和结构句，不复制样本口头禅。"
+            if replacement not in safe:
+                safe.append(replacement)
+            continue
+        if "电话号码" in text:
+            replacement = "金额、年份和比例只在有可核验来源且确有必要时使用，不展示电话号码等个人信息。"
+            if replacement not in safe:
+                safe.append(replacement)
+            continue
+        text = text.replace("可直接复制的完整话术", "原创且可编辑的话术")
+        safe.append(text)
+    return list(dict.fromkeys(safe))[:12]
+
+
 def _attach_evidence_quality(
     profile: StyleProfile,
     *,
@@ -547,6 +740,9 @@ def _attach_evidence_quality(
             "title": item.get("title"),
             "url": item.get("url"),
             "validated_observations": observations_by_id.get(item.get("sample_id"), []),
+            "timestamp_segment_count": len(item.get("segments") or []),
+            "transcript_quality": item.get("transcript_quality") or {},
+            "media_features": item.get("media_features") or {},
         }
         for item in evidence_samples
     ]
@@ -557,7 +753,17 @@ def _attach_evidence_quality(
     if llm_client is not None:
         metadata["provider"] = llm_client.config.normalized_provider
         metadata["model"] = llm_client.config.model
+        snapshot_metrics = getattr(llm_client, "snapshot_metrics", None)
+        metadata["llm_metrics"] = snapshot_metrics() if callable(snapshot_metrics) else {}
     profile.analysis_metadata = metadata
+    profile.generation_tips = sanitize_generation_tips(profile.generation_tips, profile.nickname)
+    profile.style_evolution = build_style_evolution(evidence_samples)
+    profile.script_templates = build_script_templates(profile)
+    profile.template_audit = {
+        "status": "enabled",
+        "checks": ["开头钩子", "可执行步骤", "自然互动", "来源相似度", "合理长度"],
+        "source_similarity_limit": 0.72,
+    }
     profile.style_report = profile.to_dict()["style_report"]
     return profile
 

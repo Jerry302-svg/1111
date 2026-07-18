@@ -16,7 +16,7 @@ def load_cookies_from_storage_state(
     path = Path(storage_state_path)
     if not path.exists():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     allowed = tuple(domains)
     cookies: Dict[str, str] = {}
     for cookie in data.get("cookies") or []:
@@ -40,7 +40,7 @@ def write_netscape_cookie_file(
     source = Path(storage_state_path)
     target = Path(cookie_file_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(source.read_text(encoding="utf-8"))
+    data = json.loads(source.read_text(encoding="utf-8-sig"))
     allowed = tuple(domains)
     lines = ["# Netscape HTTP Cookie File"]
     for cookie in data.get("cookies") or []:

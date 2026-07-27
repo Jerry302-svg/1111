@@ -22,6 +22,13 @@ SECTION_TITLES = [
 
 
 def render_markdown_report(profile: StyleProfile) -> str:
+    media_features = [
+        item.get("media_features") or {}
+        for item in profile.evidence_index
+        if item.get("media_features")
+    ]
+    media_success = sum(item.get("status") == "success" for item in media_features)
+    media_partial = sum(item.get("status") == "partial" for item in media_features)
     lines = [
         f"# {profile.nickname} 风格分析报告",
         "",
@@ -32,11 +39,12 @@ def render_markdown_report(profile: StyleProfile) -> str:
         "",
         "## 证据质量",
         "",
-        f"- 分析模式：{profile.analysis_mode}",
+        f"- 分析模式：{_analysis_mode_label(profile.analysis_mode)}（{profile.analysis_mode}）",
         f"- 转写覆盖率：{profile.transcript_coverage:.0%}",
         f"- 生成方式：{profile.analysis_metadata.get('generator', 'unknown')}",
         f"- 已校验逐字证据：{profile.analysis_metadata.get('observation_count', 0)} 条",
         f"- 带时间戳样本：{sum(bool(item.get('timestamp_segment_count')) for item in profile.evidence_index)} 条",
+        f"- 媒体特征：完整 {media_success} 条，部分可用 {media_partial} 条",
     ]
     if profile.quality_warnings:
         lines.append("- 质量提醒：")
@@ -44,6 +52,14 @@ def render_markdown_report(profile: StyleProfile) -> str:
             lines.append(f"  - {warning}")
     else:
         lines.append("- 质量提醒：当前样本证据完整。")
+    cache_stats = profile.analysis_metadata.get("analysis_cache") or {}
+    if cache_stats:
+        lines.append(
+            f"- 分析缓存：复用观察 {cache_stats.get('observation_hits', 0)} 条，"
+            f"复用综合报告 {cache_stats.get('synthesis_hits', 0)} 次"
+        )
+    lines.append("")
+    lines.extend(_render_next_actions(profile))
     lines.append("")
     lines.extend(_render_quick_replication_checklist(profile))
     lines.append("")
@@ -138,6 +154,30 @@ def _render_quick_replication_checklist(profile: StyleProfile) -> list[str]:
         f"- **互动**：{_first_compact(profile.cta, ['primary', 'pattern', 'common_forms', 'text'])}",
         f"- **先做**：{_compact(tips) if tips else '先复刻开头钩子、三段结构和结尾互动，不复制原事实。'}",
     ]
+
+
+def _render_next_actions(profile: StyleProfile) -> list[str]:
+    if profile.analysis_mode == "metadata_only":
+        first = "先补充至少 3 条有效转写，再判断口播节奏、停顿、情绪曲线和真实互动方式。"
+    elif profile.transcript_coverage < 0.8:
+        first = "优先补齐缺失转写；当前只迁移有逐字证据支持的结构和表达特征。"
+    else:
+        first = "先用“结构迁移清单”制作一条原创样稿，再用脚本审计检查来源相似度和敏感信息。"
+    return [
+        "## 下一步动作",
+        "",
+        f"- {first}",
+        "- 选择至少两个样本共同支持的稳定模式，不把单条视频的偶然表达当成账号固定风格。",
+        "- 发布后记录 3 秒留存、完播和互动数据，用真实结果验证迁移策略。",
+    ]
+
+
+def _analysis_mode_label(value: str) -> str:
+    return {
+        "full_transcript": "完整转写分析",
+        "mixed_evidence": "混合证据分析",
+        "metadata_only": "仅标题与描述",
+    }.get(value, "未知")
 
 
 def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_export: bool = False) -> Dict[str, str]:

@@ -18,6 +18,22 @@ Collector = Callable[[str, int, str | Path, bool], Awaitable[List[VideoItem]]]
 Downloader = Callable[[Iterable[VideoItem], str | Path, str | Path, bool], List[VideoItem]]
 Transcriber = Callable[[Iterable[VideoItem]], List[VideoItem]]
 
+RUN_MANIFEST_SCHEMA_VERSION = 2
+STAGE_PARAMETER_KEYS = {
+    "collect": ("profile_url", "top_n", "sample_strategy"),
+    "download": ("profile_url", "top_n", "sample_strategy", "download", "keep_video"),
+    "transcribe": ("profile_url", "top_n", "sample_strategy", "download", "keep_video", "transcribe"),
+    "analyze": (
+        "profile_url",
+        "top_n",
+        "sample_strategy",
+        "sample_limit",
+        "min_transcript_chars",
+        "llm_provider",
+        "llm_model",
+    ),
+}
+
 
 def write_transcripts(items: Iterable[VideoItem], path: str | Path) -> str:
     target = Path(path)
@@ -44,6 +60,7 @@ def write_run_manifest(
 ) -> str:
     target = Path(root) / "run_manifest.json"
     payload = {
+        "artifact_schema_version": RUN_MANIFEST_SCHEMA_VERSION,
         "profile_url": profile_url,
         "nickname": nickname,
         "top_n": top_n,
@@ -52,8 +69,20 @@ def write_run_manifest(
         "status": status,
         "parameters": parameters or {},
         "parameter_hash": _parameter_hash(parameters or {}),
+        "stage_parameter_hashes": {
+            stage: _stage_parameter_hash(parameters or {}, stage)
+            for stage in STAGE_PARAMETER_KEYS
+        },
         "stages": stages,
         "items": [_manifest_item(item) for item in items],
+        "artifact_hashes": {
+            name: _file_hash(Path(root) / filename)
+            for name, filename in (
+                ("profile_videos", "profile_videos.json"),
+                ("transcripts", "transcripts.json"),
+            )
+            if (Path(root) / filename).exists()
+        },
     }
     temp = target.with_suffix(f"{target.suffix}.tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -64,6 +93,22 @@ def write_run_manifest(
 def _parameter_hash(parameters: Dict[str, Any]) -> str:
     payload = json.dumps(parameters, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _stage_parameter_hash(parameters: Dict[str, Any], stage: str) -> str:
+    keys = STAGE_PARAMETER_KEYS[stage]
+    return _parameter_hash({key: parameters.get(key) for key in keys})
+
+
+def _file_hash(path: str | Path) -> str:
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with target.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:16]
 
 
 def _pipeline_parameters(
@@ -78,6 +123,8 @@ def _pipeline_parameters(
     min_transcript_chars: int,
     sample_strategy: str,
     redact_export: bool,
+    llm_provider: str,
+    llm_model: str,
 ) -> Dict[str, Any]:
     return {
         "profile_url": profile_url,
@@ -90,25 +137,51 @@ def _pipeline_parameters(
         "min_transcript_chars": int(min_transcript_chars or 0),
         "sample_strategy": sample_strategy,
         "redact_export": bool(redact_export),
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
     }
 
 
-def _resume_manifest_matches(path: str | Path, parameters: Dict[str, Any]) -> bool:
+def _resume_manifest_matches(
+    path: str | Path,
+    parameters: Dict[str, Any],
+    stage: str = "collect",
+) -> bool:
     manifest_path = Path(path)
     if not manifest_path.exists():
-        return True
+        return False
     try:
         previous = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return False
-    previous_parameters = previous.get("parameters") or {
-        "profile_url": previous.get("profile_url"),
-        "top_n": previous.get("top_n"),
-    }
-    return (
-        str(previous_parameters.get("profile_url") or "").strip() == str(parameters.get("profile_url") or "").strip()
-        and int(previous_parameters.get("top_n") or 0) == int(parameters.get("top_n") or 0)
+    if int(previous.get("artifact_schema_version") or 0) != RUN_MANIFEST_SCHEMA_VERSION:
+        return False
+    expected_stage_hash = _stage_parameter_hash(parameters, stage)
+    if (previous.get("stage_parameter_hashes") or {}).get(stage) != expected_stage_hash:
+        return False
+    root = manifest_path.parent
+    artifact_hashes = previous.get("artifact_hashes") or {}
+    return any(
+        expected
+        and expected == _file_hash(root / filename)
+        for name, filename in (
+            ("profile_videos", "profile_videos.json"),
+            ("transcripts", "transcripts.json"),
+        )
+        if (expected := artifact_hashes.get(name))
     )
+
+
+def _manifest_artifact_matches(manifest_path: str | Path, name: str, filename: str) -> bool:
+    target = Path(manifest_path)
+    if not target.exists():
+        return False
+    try:
+        manifest = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    expected = (manifest.get("artifact_hashes") or {}).get(name)
+    return bool(expected) and expected == _file_hash(target.parent / filename)
 
 
 def _manifest_item(item: VideoItem) -> Dict[str, Any]:
@@ -152,7 +225,20 @@ def _needs_transcribe_retry(item: VideoItem) -> bool:
     metadata = item.metadata or {}
     if (item.transcript or "").strip() and metadata.get("transcribe_status") == "success":
         return False
-    return bool(metadata.get("audio_path"))
+    audio_path = Path(str(metadata.get("audio_path") or ""))
+    return bool(str(metadata.get("audio_path") or "").strip()) and audio_path.exists()
+
+
+def _needs_download_retry(item: VideoItem, keep_video: bool) -> bool:
+    metadata = item.metadata or {}
+    if metadata.get("download_status") != "success":
+        return True
+    if (item.transcript or "").strip() and metadata.get("transcribe_status") == "success":
+        video_path = Path(str(metadata.get("video_path") or ""))
+        return bool(keep_video and not video_path.exists())
+    audio_path = Path(str(metadata.get("audio_path") or ""))
+    video_path = Path(str(metadata.get("video_path") or ""))
+    return not audio_path.exists() or bool(keep_video and not video_path.exists())
 
 
 def _replace_items(items: List[VideoItem], replacements: Iterable[VideoItem]) -> List[VideoItem]:
@@ -168,6 +254,7 @@ async def _default_full_collector(
     keep_video: bool,
     max_concurrency: int,
     sample_strategy: str,
+    progress_callback: Optional[Callable[[List[VideoItem], int, int], None]] = None,
 ) -> Dict[str, object]:
     return await collect_and_download_profile(
         profile_url=profile_url,
@@ -177,6 +264,7 @@ async def _default_full_collector(
         keep_video=keep_video,
         max_concurrency=max_concurrency,
         sample_strategy=sample_strategy,
+        progress_callback=progress_callback,
     )
 
 
@@ -219,9 +307,16 @@ async def run_profile_pipeline(
         min_transcript_chars=min_transcript_chars,
         sample_strategy=sample_strategy,
         redact_export=redact_export,
+        llm_provider=llm_client.config.normalized_provider if llm_client else "",
+        llm_model=llm_client.config.model if llm_client else "",
     )
     manifest_target = root / "run_manifest.json"
-    resume_allowed = resume and _resume_manifest_matches(manifest_target, parameters)
+    resume_allowed = resume and _resume_manifest_matches(manifest_target, parameters, "collect")
+    transcript_resume_allowed = resume and _resume_manifest_matches(
+        manifest_target,
+        parameters,
+        "transcribe",
+    )
 
     def checkpoint(current_items: Iterable[VideoItem], status: str = "running") -> str:
         return write_run_manifest(
@@ -260,19 +355,74 @@ async def run_profile_pipeline(
         processed = transcribe_video_items(targets, progress_callback=on_progress)
         return _replace_items(current_items, processed) if retry_items is not None else list(processed)
 
-    if resume_allowed and Path(transcripts_path).exists():
+    async def download_with_checkpoints(
+        current_items: List[VideoItem],
+        retry_items: Optional[List[VideoItem]] = None,
+    ) -> List[VideoItem]:
+        targets = retry_items if retry_items is not None else current_items
+        if not targets:
+            return current_items
+        if downloader is not None:
+            processed = list(downloader(targets, root, storage_state_path, keep_video=keep_video))
+            merged = _replace_items(current_items, processed) if retry_items is not None else processed
+            save_video_items(merged, root / "profile_videos.json")
+            checkpoint(merged)
+            return merged
+
+        def on_progress(snapshot: List[VideoItem], processed_count: int, total: int) -> None:
+            merged = _replace_items(current_items, snapshot) if retry_items is not None else snapshot
+            save_video_items(merged, root / "profile_videos.json")
+            stages["download"] = {
+                "status": "running",
+                "items": len(current_items),
+                "processed": processed_count,
+                "pending": max(0, total - processed_count),
+            }
+            checkpoint(merged)
+
+        processed = await download_video_items(
+            targets,
+            output_dir=root,
+            storage_state_path=storage_state_path,
+            keep_video=keep_video,
+            max_concurrency=max_concurrency,
+            progress_callback=on_progress,
+        )
+        merged = _replace_items(current_items, processed) if retry_items is not None else list(processed)
+        save_video_items(merged, root / "profile_videos.json")
+        return merged
+
+    if (
+        transcript_resume_allowed
+        and Path(transcripts_path).exists()
+        and _manifest_artifact_matches(manifest_target, "transcripts", "transcripts.json")
+    ):
         transcript_items = load_video_items(transcripts_path)
-        base_items = load_video_items(profile_videos_path) if Path(profile_videos_path).exists() else []
+        base_items = (
+            load_video_items(profile_videos_path)
+            if _manifest_artifact_matches(manifest_target, "profile_videos", "profile_videos.json")
+            else []
+        )
         items = _merge_resume_items(base_items, transcript_items)
-        if not Path(profile_videos_path).exists():
+        if not _manifest_artifact_matches(manifest_target, "profile_videos", "profile_videos.json"):
             profile_videos_path = save_video_items(items, root / "profile_videos.json")
+        download_retry_items = [
+            item for item in items if download and _needs_download_retry(item, keep_video)
+        ]
+        if download_retry_items:
+            items = await download_with_checkpoints(items, download_retry_items)
         retry_items = [item for item in items if transcribe and _needs_transcribe_retry(item)]
         reused = len(items) - len(retry_items)
         if retry_items:
             items = transcribe_with_checkpoints(items, retry_items)
             transcripts_path = write_transcripts(items, root / "transcripts.json")
         stages["collect"] = {"status": "reused", "items": len(items)}
-        stages["download"] = {"status": "reused", "items": len(items)}
+        stages["download"] = {
+            "status": "resumed" if download_retry_items else "reused",
+            "items": len(items),
+            "retried": len(download_retry_items),
+            "success": len([item for item in items if item.metadata.get("download_status") == "success"]),
+        }
         stages["transcribe"] = {
             "status": "resumed",
             "items": len(items),
@@ -280,20 +430,53 @@ async def run_profile_pipeline(
             "retried": len(retry_items),
             "success": len([item for item in items if item.metadata.get("transcribe_status") == "success"]),
         }
-    elif resume_allowed and Path(profile_videos_path).exists():
+    elif (
+        resume_allowed
+        and Path(profile_videos_path).exists()
+        and _manifest_artifact_matches(manifest_target, "profile_videos", "profile_videos.json")
+    ):
         items = load_video_items(profile_videos_path)
         stages["collect"] = {"status": "reused", "items": len(items)}
+        download_retry_items = [
+            item for item in items if download and _needs_download_retry(item, keep_video)
+        ]
+        if download_retry_items:
+            items = await download_with_checkpoints(items, download_retry_items)
+        stages["download"] = {
+            "status": "resumed" if download_retry_items else "reused" if download else "skipped",
+            "items": len(items),
+            "retried": len(download_retry_items),
+            "success": len([item for item in items if item.metadata.get("download_status") == "success"]),
+        }
         if transcribe:
-            items = transcribe_with_checkpoints(items)
+            retry_items = [item for item in items if _needs_transcribe_retry(item)]
+            items = transcribe_with_checkpoints(items, retry_items)
+        else:
+            retry_items = []
         stages["transcribe"] = {
             "status": "completed" if transcribe else "skipped",
             "items": len(items),
             "success": len([item for item in items if item.metadata.get("transcribe_status") == "success"]),
-            "reused": 0,
-            "retried": len(items) if transcribe else 0,
+            "reused": len(items) - len(retry_items),
+            "retried": len(retry_items),
         }
         transcripts_path = write_transcripts(items, root / "transcripts.json")
     elif download and collector is None and downloader is None:
+        def on_default_download_progress(
+            snapshot: List[VideoItem],
+            processed_count: int,
+            total: int,
+        ) -> None:
+            save_video_items(snapshot, root / "profile_videos.json")
+            stages["collect"] = {"status": "completed", "items": len(snapshot)}
+            stages["download"] = {
+                "status": "running",
+                "items": len(snapshot),
+                "processed": processed_count,
+                "pending": max(0, total - processed_count),
+            }
+            checkpoint(snapshot)
+
         full_result = await _default_full_collector(
             profile_url,
             top_n,
@@ -302,6 +485,7 @@ async def run_profile_pipeline(
             keep_video,
             max_concurrency,
             sample_strategy,
+            progress_callback=on_default_download_progress,
         )
         if full_result.get("error"):
             raise RuntimeError(str(full_result["error"]))
@@ -331,17 +515,10 @@ async def run_profile_pipeline(
         active_collector = collector or collect_profile_topn
         items = await active_collector(profile_url, top_n, storage_state_path, headless)
         stages["collect"] = {"status": "completed", "items": len(items)}
+        profile_videos_path = save_video_items(items, root / "profile_videos.json")
+        checkpoint(items)
         if download:
-            if downloader:
-                items = downloader(items, root, storage_state_path, keep_video=keep_video)
-            else:
-                items = await download_video_items(
-                    items,
-                    output_dir=root,
-                    storage_state_path=storage_state_path,
-                    keep_video=keep_video,
-                    max_concurrency=max_concurrency,
-                )
+            items = await download_with_checkpoints(items)
         stages["download"] = {
             "status": "completed" if download else "skipped",
             "items": len(items),
@@ -368,6 +545,7 @@ async def run_profile_pipeline(
         llm_client=llm_client,
         sample_limit=sample_limit,
         min_transcript_chars=min_transcript_chars,
+        cache_dir=root / ".analysis_cache",
     )
     stages["analyze"] = {
         "status": "completed",
@@ -381,10 +559,12 @@ async def run_profile_pipeline(
             [
                 item
                 for item in profile.evidence_index
-                if (item.get("media_features") or {}).get("status") == "success"
+                if (item.get("media_features") or {}).get("successful_components")
+                or (item.get("media_features") or {}).get("status") == "success"
             ]
         ),
         "llm_metrics": profile.analysis_metadata.get("llm_metrics") or {},
+        "cache": profile.analysis_metadata.get("analysis_cache") or {},
     }
     outputs = write_outputs(profile, root, redact_export=redact_export)
     manifest_path = checkpoint(items, status="completed")

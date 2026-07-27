@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.0] - 2026-07-27
+
+### Added
+
+- Versioned, stage-specific resume fingerprints with artifact hash validation.
+- Per-video download checkpoints and missing-media retry during resumed runs.
+- Persistent per-sample observation and final-synthesis caches keyed by evidence, prompt version, provider, and model.
+- Reader-facing next actions, media-component coverage, and cache reuse statistics in Markdown reports.
+
+### Changed
+
+- FFmpeg scene/silence detection and Tesseract OCR now expose component-level success, partial, unavailable, and failure states.
+- Offline quality checks revalidate every quoted observation against the stored source excerpt.
+- Deterministic fallback guidance is domain-neutral and avoids private-message collection as a default CTA.
+- Missing or legacy manifests are treated as incompatible instead of silently reusing unverified artifacts.
+
 ## [0.3.0] - 2026-07-18
 
 ### Added

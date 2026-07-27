@@ -515,12 +515,13 @@ async def download_video_items(
     storage_state_path: str | Path = "runtime/douyin_storage_state.json",
     keep_video: bool = True,
     max_concurrency: int = 3,
+    progress_callback: Optional[Callable[[List[VideoItem], int, int], None]] = None,
 ) -> List[VideoItem]:
     cookies = load_cookies_from_storage_state(storage_state_path)
     semaphore = asyncio.Semaphore(max(1, min(max_concurrency, 5)))
     item_list = list(items)
 
-    async def _one(index: int, item: VideoItem) -> VideoItem:
+    async def _one(index: int, item: VideoItem) -> tuple[int, VideoItem]:
         aweme_id = item.metadata.get("aweme_id") or extract_aweme_id(item.url)
         async with semaphore:
             if aweme_id:
@@ -543,9 +544,22 @@ async def download_video_items(
                 Path(result["video_path"]).unlink(missing_ok=True)
             except OSError:
                 pass
-        return item
+        return index - 1, item
 
-    return await asyncio.gather(*[_one(index, item) for index, item in enumerate(item_list, 1)])
+    tasks = [_one(index, item) for index, item in enumerate(item_list, 1)]
+    results: List[Optional[VideoItem]] = [None] * len(item_list)
+    completed_count = 0
+    for completed in asyncio.as_completed(tasks):
+        index, item = await completed
+        results[index] = item
+        completed_count += 1
+        if progress_callback is not None:
+            snapshot = [
+                result if result is not None else item_list[position]
+                for position, result in enumerate(results)
+            ]
+            progress_callback(snapshot, completed_count, len(item_list))
+    return [item for item in results if item is not None]
 
 
 async def collect_and_download_profile(
@@ -556,6 +570,7 @@ async def collect_and_download_profile(
     keep_video: bool = True,
     max_concurrency: int = 3,
     sample_strategy: str = "balanced",
+    progress_callback: Optional[Callable[[List[VideoItem], int, int], None]] = None,
 ) -> Dict[str, Any]:
     cookies = load_cookies_from_storage_state(storage_state_path)
     collect_result = await fetch_user_posts_top10(
@@ -592,6 +607,7 @@ async def collect_and_download_profile(
         storage_state_path=storage_state_path,
         keep_video=keep_video,
         max_concurrency=max_concurrency,
+        progress_callback=progress_callback,
     )
     return {"items": downloaded, "blogger": collect_result.get("blogger") or {}, "error": None}
 

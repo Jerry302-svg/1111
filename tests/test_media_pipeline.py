@@ -3,8 +3,47 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from douyin_style_profiler import pipeline
 from douyin_style_profiler.schemas import VideoItem
+
+
+def write_resume_manifest(
+    root,
+    items,
+    *,
+    profile_url="https://v.douyin.com/example/",
+    top_n=0,
+    download=False,
+    transcribe=True,
+    sample_limit=0,
+    min_transcript_chars=0,
+):
+    parameters = pipeline._pipeline_parameters(
+        profile_url=profile_url,
+        top_n=top_n,
+        download=download,
+        transcribe=transcribe,
+        keep_video=True,
+        max_concurrency=3,
+        sample_limit=sample_limit,
+        min_transcript_chars=min_transcript_chars,
+        sample_strategy="balanced",
+        redact_export=False,
+        llm_provider="",
+        llm_model="",
+    )
+    pipeline.write_run_manifest(
+        root=root,
+        profile_url=profile_url,
+        nickname="测试账号",
+        top_n=top_n,
+        stages={},
+        items=items,
+        parameters=parameters,
+        status="running",
+    )
 
 
 class MediaPipelineTest(unittest.TestCase):
@@ -105,6 +144,43 @@ class MediaPipelineTest(unittest.TestCase):
             self.assertEqual(result[0].transcript, "这是一段自动转写出来的口播内容。")
             self.assertEqual(result[0].metadata["transcribe_status"], "success")
             self.assertEqual(result[0].metadata["audio_path"], str(audio_path))
+
+    def test_download_video_items_checkpoints_each_completed_item(self):
+        from douyin_style_profiler.media import download_video_items
+
+        async def fake_download(aweme_id, output_dir, cookies, raw_aweme_data, title, index):
+            return {
+                "aweme_id": aweme_id,
+                "video_path": str(Path(output_dir) / f"{aweme_id}.mp4"),
+                "audio_path": str(Path(output_dir) / f"{aweme_id}.mp3"),
+                "media_features": {"status": "success"},
+                "error": None,
+            }
+
+        items = [
+            VideoItem(url=f"https://www.douyin.com/video/{index}", metadata={"aweme_id": str(index)})
+            for index in range(1, 3)
+        ]
+        checkpoints = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("douyin_style_profiler.media.load_cookies_from_storage_state", return_value={}),
+            patch("douyin_style_profiler.media.download_single_video", new=fake_download),
+        ):
+            result = asyncio.run(
+                download_video_items(
+                    items,
+                    output_dir=tmp,
+                    progress_callback=lambda snapshot, processed, total: checkpoints.append(
+                        (processed, total)
+                    ),
+                )
+            )
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(checkpoints), 2)
+        self.assertEqual(sorted(processed for processed, _ in checkpoints), [1, 2])
+        self.assertTrue(all(total == 2 for _, total in checkpoints))
 
     def test_postprocess_transcript_removes_spaces_adds_model_punctuation_and_simplifies(self):
         from douyin_style_profiler.media import postprocess_transcript
@@ -208,6 +284,16 @@ class MediaPipelineTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            resume_items = pipeline.load_video_items(transcripts_path)
+            write_resume_manifest(
+                root,
+                resume_items,
+                top_n=3,
+                download=False,
+                transcribe=True,
+                sample_limit=1,
+                min_transcript_chars=10,
+            )
 
             outputs = asyncio.run(
                 run_profile_pipeline(
@@ -217,6 +303,7 @@ class MediaPipelineTest(unittest.TestCase):
                     storage_state_path=root / "state.json",
                     output_dir=root,
                     llm_client=None,
+                    download=False,
                     resume=True,
                     collector=forbidden_collector,
                     sample_limit=1,
@@ -267,6 +354,8 @@ class MediaPipelineTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (root / "1.mp3").write_bytes(b"audio")
+            (root / "2.mp3").write_bytes(b"audio")
             (root / "transcripts.json").write_text(
                 json.dumps(
                     [
@@ -291,6 +380,15 @@ class MediaPipelineTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            resume_items = pipeline.load_video_items(root / "transcripts.json")
+            write_resume_manifest(
+                root,
+                resume_items,
+                top_n=2,
+                download=False,
+                transcribe=True,
+                min_transcript_chars=10,
+            )
 
             outputs = asyncio.run(
                 run_profile_pipeline(
@@ -300,6 +398,7 @@ class MediaPipelineTest(unittest.TestCase):
                     storage_state_path=root / "state.json",
                     output_dir=root,
                     llm_client=None,
+                    download=False,
                     resume=True,
                     collector=forbidden_collector,
                     transcriber=fake_transcriber,
@@ -315,6 +414,57 @@ class MediaPipelineTest(unittest.TestCase):
             self.assertEqual(manifest["stages"]["transcribe"]["reused"], 1)
             self.assertEqual(manifest["stages"]["transcribe"]["retried"], 1)
             self.assertEqual(manifest["items"][1]["transcribe_status"], "success")
+
+    def test_resume_requires_versioned_manifest_hashes_and_uses_stage_fingerprints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile_path = root / "profile_videos.json"
+            profile_path.write_text(
+                json.dumps([{"url": "https://example.com/1", "title": "样本", "metadata": {}}]),
+                encoding="utf-8",
+            )
+            parameters = pipeline._pipeline_parameters(
+                profile_url="https://example.com/profile",
+                top_n=1,
+                download=False,
+                transcribe=False,
+                keep_video=True,
+                max_concurrency=3,
+                sample_limit=1,
+                min_transcript_chars=10,
+                sample_strategy="balanced",
+                redact_export=False,
+                llm_provider="",
+                llm_model="",
+            )
+
+            self.assertFalse(
+                pipeline._resume_manifest_matches(root / "run_manifest.json", parameters)
+            )
+
+            pipeline.write_run_manifest(
+                root=root,
+                profile_url="https://example.com/profile",
+                nickname="测试账号",
+                top_n=1,
+                stages={},
+                items=pipeline.load_video_items(profile_path),
+                parameters=parameters,
+                status="running",
+            )
+            changed_analysis = {**parameters, "sample_limit": 5}
+
+            self.assertTrue(
+                pipeline._resume_manifest_matches(root / "run_manifest.json", changed_analysis, "collect")
+            )
+            self.assertFalse(
+                pipeline._resume_manifest_matches(root / "run_manifest.json", changed_analysis, "analyze")
+            )
+
+            profile_path.write_text("[]", encoding="utf-8")
+            self.assertFalse(
+                pipeline._resume_manifest_matches(root / "run_manifest.json", parameters, "collect")
+            )
 
 
 if __name__ == "__main__":

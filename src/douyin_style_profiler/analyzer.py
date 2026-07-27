@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .llm import LLMClient
 from .schemas import STYLE_MODULE_KEYS, StyleProfile, VideoItem
 from .templates import build_script_templates
+
+
+OBSERVATION_CACHE_VERSION = 1
+SYNTHESIS_CACHE_VERSION = 1
 
 
 def analyze_style(
@@ -20,16 +26,18 @@ def analyze_style(
     transcript_coverage: float = 1.0,
     quality_warnings: Optional[List[str]] = None,
     observation_limit: int = 8,
+    cache_dir: str | Path | None = None,
 ) -> StyleProfile:
     clean_transcripts = [text.strip() for text in transcripts if text and text.strip()]
     if not clean_transcripts:
         raise ValueError("至少需要一条转写文本才能生成风格分析")
     if llm_client:
         source_samples = evidence_samples or _transcripts_to_evidence_samples(clean_transcripts)
-        observations, observation_warnings = collect_sample_observations(
+        observations, observation_warnings, cache_stats = collect_sample_observations(
             source_samples,
             llm_client,
             limit=observation_limit,
+            cache_dir=cache_dir,
         )
         prompt = build_style_prompt(
             clean_transcripts,
@@ -39,7 +47,20 @@ def analyze_style(
             observations=observations,
             analysis_mode=analysis_mode,
         )
-        raw = llm_client.complete(prompt, temperature=0.2, max_tokens=5000)
+        synthesis_key = _analysis_cache_key(
+            {
+                "version": SYNTHESIS_CACHE_VERSION,
+                "client": _client_identity(llm_client),
+                "prompt": prompt,
+            }
+        )
+        cached_synthesis = _read_cache(Path(cache_dir) / "synthesis" / f"{synthesis_key}.json") if cache_dir else {}
+        raw = str(cached_synthesis.get("raw") or "")
+        if raw and not style_profile_validation_errors(raw):
+            cache_stats["synthesis_hits"] = 1
+        else:
+            raw = llm_client.complete(prompt, temperature=0.2, max_tokens=5000)
+            cache_stats["synthesis_misses"] = 1
         missing = style_profile_validation_errors(raw)
         if missing:
             repaired = llm_client.complete(
@@ -71,6 +92,11 @@ def analyze_style(
                 raw = regenerated
             else:
                 raw = repaired
+        if cache_dir and not style_profile_validation_errors(raw):
+            _write_cache(
+                Path(cache_dir) / "synthesis" / f"{synthesis_key}.json",
+                {"raw": raw},
+            )
         profile = parse_llm_style_profile(
             raw,
             nickname=nickname,
@@ -86,6 +112,7 @@ def analyze_style(
             transcript_coverage=transcript_coverage,
             quality_warnings=[*(quality_warnings or []), *observation_warnings],
             llm_client=llm_client,
+            cache_stats=cache_stats,
         )
     profile = deterministic_style_profile(clean_transcripts, nickname=nickname, source_url=source_url, samples=samples or [])
     if analysis_mode == "metadata_only":
@@ -98,6 +125,7 @@ def analyze_style(
         transcript_coverage=transcript_coverage,
         quality_warnings=quality_warnings or [],
         llm_client=None,
+        cache_stats={},
     )
 
 
@@ -108,6 +136,7 @@ def analyze_video_items(
     llm_client: Optional[LLMClient] = None,
     sample_limit: int = 0,
     min_transcript_chars: int = 0,
+    cache_dir: str | Path | None = None,
 ) -> StyleProfile:
     selected, sample_metadata = select_analysis_samples(
         videos,
@@ -140,6 +169,7 @@ def analyze_video_items(
         analysis_mode=analysis_mode,
         transcript_coverage=transcript_coverage,
         quality_warnings=quality_warnings,
+        cache_dir=cache_dir,
     )
 
 
@@ -334,26 +364,96 @@ def collect_sample_observations(
     llm_client: LLMClient,
     *,
     limit: int = 8,
-) -> tuple[List[Dict[str, Any]], List[str]]:
+    cache_dir: str | Path | None = None,
+) -> tuple[List[Dict[str, Any]], List[str], Dict[str, int]]:
     observations: List[Dict[str, Any]] = []
     warnings: List[str] = []
+    cache_stats = {
+        "observation_hits": 0,
+        "observation_misses": 0,
+        "synthesis_hits": 0,
+        "synthesis_misses": 0,
+    }
     for sample in evidence_samples[: max(1, int(limit or 8))]:
         sample_id = str(sample.get("sample_id") or "")
+        cache_key = _analysis_cache_key(
+            {
+                "version": OBSERVATION_CACHE_VERSION,
+                "client": _client_identity(llm_client),
+                "sample": sample,
+            }
+        )
+        cache_path = Path(cache_dir) / "observations" / f"{cache_key}.json" if cache_dir else None
         try:
-            raw = llm_client.complete(build_sample_observation_prompt(sample), temperature=0.1, max_tokens=1000)
-            parsed = parse_sample_observation(
-                raw,
-                sample_id=sample_id,
-                source_text=str(sample.get("text") or ""),
-                segments=list(sample.get("segments") or []),
-            )
+            parsed = _read_cache(cache_path) if cache_path else {}
+            if _cached_observation_is_valid(parsed, sample):
+                cache_stats["observation_hits"] += 1
+            else:
+                raw = llm_client.complete(build_sample_observation_prompt(sample), temperature=0.1, max_tokens=1000)
+                parsed = parse_sample_observation(
+                    raw,
+                    sample_id=sample_id,
+                    source_text=str(sample.get("text") or ""),
+                    segments=list(sample.get("segments") or []),
+                )
+                cache_stats["observation_misses"] += 1
+                if parsed["observations"] and cache_path:
+                    _write_cache(cache_path, parsed)
             if parsed["observations"]:
                 observations.append(parsed)
             else:
                 warnings.append(f"{sample_id} 未提取到可回溯的逐字证据。")
         except Exception as exc:
             warnings.append(f"{sample_id} 证据提取失败：{exc}")
-    return observations, warnings
+    return observations, warnings, cache_stats
+
+
+def _client_identity(llm_client: LLMClient) -> Dict[str, str]:
+    config = getattr(llm_client, "config", None)
+    return {
+        "provider": str(getattr(config, "normalized_provider", "") or ""),
+        "model": str(getattr(config, "model", "") or ""),
+    }
+
+
+def _analysis_cache_key(value: Dict[str, Any]) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _read_cache(path: Path | None) -> Dict[str, Any]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_cache(path: Path, value: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(f"{path.suffix}.tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def _cached_observation_is_valid(value: Dict[str, Any], sample: Dict[str, Any]) -> bool:
+    if value.get("sample_id") != sample.get("sample_id"):
+        return False
+    source_text = str(sample.get("text") or "")
+    observations = value.get("observations")
+    return bool(
+        isinstance(observations, list)
+        and observations
+        and all(
+            isinstance(item, dict)
+            and item.get("claim")
+            and item.get("evidence")
+            and str(item["evidence"]) in source_text
+            for item in observations
+        )
+    )
 
 
 def _sample_quality_details(video: VideoItem) -> tuple[int, List[str]]:
@@ -390,7 +490,8 @@ def _sample_quality_details(video: VideoItem) -> tuple[int, List[str]]:
     if comment_count:
         score += min(comment_count, 300) // 10
         notes.append("评论互动较高")
-    if (metadata.get("media_features") or {}).get("status") == "success":
+    media_features = metadata.get("media_features") or {}
+    if _media_component_succeeded(media_features, "scene_detection"):
         score += 8
         notes.append("含媒体特征")
     return max(0, int(score)), notes
@@ -575,7 +676,7 @@ def deterministic_style_profile(
             "natural_speech": "允许轻微停顿和换个说法，避免书面报告腔。",
         },
         cta={
-            "pattern": "把用户当前卡点留到评论区或私信。",
+            "pattern": "邀请用户在公开互动区描述非敏感的阶段或常见障碍。",
             "observed_terms": cta_terms or ["评论区"],
         },
         topic_selection={
@@ -593,7 +694,7 @@ def deterministic_style_profile(
         },
         user_psychology={
             "surface_need": "想知道这件事该怎么办",
-            "deep_fear": "怕走错第一步、浪费时间或被对方拿捏",
+            "deep_fear": "怕做错选择、浪费时间或投入后没有结果",
             "trust_trigger": "具体场景、明确步骤、保守边界",
         },
         signature_mark={
@@ -605,7 +706,7 @@ def deterministic_style_profile(
             "每 1-2 句推进一个判断，避免长句堆概念。",
             "中段必须给用户一个能马上执行的小动作。",
             "不要复制对标账号的事实、案例和身份，只学习结构和表达。",
-            "结尾用评论区/私信引导用户留下具体场景。",
+            "结尾邀请用户描述非敏感的一般场景或常见障碍。",
             "语气可以直接，但不要辱骂、恐吓或承诺结果。",
             "加入自然口语连接词，比如“其实”“你看”“说白了”。",
             "保持目标用户视角一致，正文里的“你”只指目标用户。",
@@ -634,8 +735,16 @@ def _cohort_metrics(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
         return {"sample_count": 0}
     transcript_lengths = [len(str(item.get("text") or "")) for item in samples]
     media = [item.get("media_features") or {} for item in samples]
-    shot_values = [float(item.get("average_shot_seconds") or 0.0) for item in media if item.get("status") == "success"]
-    silence_values = [float(item.get("silence_ratio") or 0.0) for item in media if item.get("status") == "success"]
+    shot_values = [
+        float(item.get("average_shot_seconds") or 0.0)
+        for item in media
+        if _media_component_succeeded(item, "scene_detection")
+    ]
+    silence_values = [
+        float(item.get("silence_ratio") or 0.0)
+        for item in media
+        if _media_component_succeeded(item, "silence_detection")
+    ]
     return {
         "sample_count": len(samples),
         "average_transcript_chars": round(sum(transcript_lengths) / len(transcript_lengths), 1),
@@ -677,6 +786,13 @@ def build_style_evolution(evidence_samples: List[Dict[str, Any]]) -> Dict[str, A
         "high_engagement": popular,
         "observed_changes": changes or ["当前未发现超过阈值的明显量化变化。"],
     }
+
+
+def _media_component_succeeded(features: Dict[str, Any], component: str) -> bool:
+    detail = features.get(component)
+    if isinstance(detail, dict):
+        return detail.get("status") == "success"
+    return features.get("status") == "success"
 
 
 def sanitize_generation_tips(tips: Iterable[str], nickname: str) -> List[str]:
@@ -728,6 +844,7 @@ def _attach_evidence_quality(
     transcript_coverage: float,
     quality_warnings: List[str],
     llm_client: Optional[LLMClient],
+    cache_stats: Dict[str, int],
 ) -> StyleProfile:
     observations_by_id = {item.get("sample_id"): item.get("observations") or [] for item in observations}
     profile.analysis_mode = analysis_mode
@@ -739,6 +856,7 @@ def _attach_evidence_quality(
             "source_type": item.get("source_type"),
             "title": item.get("title"),
             "url": item.get("url"),
+            "source_excerpt": item.get("excerpt") or "",
             "validated_observations": observations_by_id.get(item.get("sample_id"), []),
             "timestamp_segment_count": len(item.get("segments") or []),
             "transcript_quality": item.get("transcript_quality") or {},
@@ -753,6 +871,7 @@ def _attach_evidence_quality(
     if llm_client is not None:
         metadata["provider"] = llm_client.config.normalized_provider
         metadata["model"] = llm_client.config.model
+        metadata["analysis_cache"] = cache_stats
         snapshot_metrics = getattr(llm_client, "snapshot_metrics", None)
         metadata["llm_metrics"] = snapshot_metrics() if callable(snapshot_metrics) else {}
     profile.analysis_metadata = metadata

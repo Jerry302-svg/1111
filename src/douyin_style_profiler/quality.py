@@ -15,14 +15,19 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
     completeness = round(len(present) / len(required), 3)
 
     evidence_index = data.get("evidence_index") or []
-    observations = [
-        observation
+    observation_sources = [
+        (observation, str(sample.get("source_excerpt") or ""))
         for sample in evidence_index
         if isinstance(sample, dict)
         for observation in (sample.get("validated_observations") or [])
         if isinstance(observation, dict)
     ]
-    grounded = [item for item in observations if item.get("evidence") and item.get("claim")]
+    observations = [item for item, _ in observation_sources]
+    grounded = [
+        item
+        for item, source in observation_sources
+        if item.get("evidence") and item.get("claim") and str(item["evidence"]) in source
+    ]
     grounded_rate = round(len(grounded) / len(observations), 3) if observations else 1.0
     generator = (data.get("analysis_metadata") or {}).get("generator")
     llm_has_validated_observations = generator != "llm" or bool(observations)
@@ -32,7 +37,7 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
     media_feature_samples = [
         item
         for item in evidence_index
-        if isinstance(item, dict) and (item.get("media_features") or {}).get("status") == "success"
+        if isinstance(item, dict) and _has_successful_media_component(item.get("media_features") or {})
     ]
 
     unsupported_speech_claims = 0
@@ -92,3 +97,9 @@ def _has_value(value: Any) -> bool:
     if isinstance(value, (list, tuple, set)):
         return any(_has_value(item) for item in value)
     return True
+
+
+def _has_successful_media_component(features: Dict[str, Any]) -> bool:
+    if features.get("successful_components"):
+        return True
+    return features.get("status") == "success"

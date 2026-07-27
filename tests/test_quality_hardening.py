@@ -221,3 +221,22 @@ def test_offline_quality_gate_rejects_llm_report_without_validated_observations(
     assert result["passed"] is False
     assert result["checks"]["llm_has_validated_observations"] is False
     assert result["metrics"]["validated_observation_count"] == 0
+
+
+def test_offline_quality_gate_rechecks_observation_against_source_excerpt():
+    from douyin_style_profiler.analyzer import analyze_video_items
+    from douyin_style_profiler.quality import evaluate_style_profile
+
+    profile = analyze_video_items(
+        [VideoItem(url="https://example.com/1", transcript="先告诉你结果，再解释原因。")]
+    )
+    data = profile.to_dict()
+    data["evidence_index"][0]["validated_observations"] = [
+        {"dimension": "hook", "claim": "结果前置", "evidence": "原文里并不存在的句子"}
+    ]
+
+    result = evaluate_style_profile(data)
+
+    assert result["passed"] is False
+    assert result["checks"]["all_observations_grounded"] is False
+    assert result["metrics"]["grounded_observation_rate"] == 0.0

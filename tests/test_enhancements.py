@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from douyin_style_profiler.analyzer import analyze_video_items, parse_sample_observation, sanitize_generation_tips
 from douyin_style_profiler.media import _timestamp_segments, evaluate_transcript_quality
@@ -152,3 +153,91 @@ def test_style_generation_recovers_when_first_repair_is_still_sparse():
 
     assert profile.summary == "完整总结"
     assert client.report_calls == 3
+
+
+def test_llm_analysis_cache_reuses_observations_and_final_synthesis(tmp_path):
+    complete = {"summary": "先给判断，再拆步骤", "generation_tips": ["保持原创"]}
+    for key in STYLE_MODULE_KEYS:
+        if key != "generation_tips":
+            complete[key] = {"pattern": key, "evidence_sample_ids": ["S1"]}
+
+    class CacheClient:
+        class Config:
+            normalized_provider = "fake"
+            model = "cache-model"
+
+        config = Config()
+
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, temperature=0.2, max_tokens=5000):
+            self.calls += 1
+            if "逐样本证据提取器" in messages[0]["content"]:
+                return json.dumps(
+                    {
+                        "sample_id": "S1",
+                        "observations": [
+                            {"dimension": "hook", "claim": "结果前置", "evidence": "先告诉你结果"}
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(complete, ensure_ascii=False)
+
+    client = CacheClient()
+    videos = [
+        VideoItem(
+            url="https://example.com/1",
+            transcript="先告诉你结果，再解释原因。",
+        )
+    ]
+
+    first = analyze_video_items(videos, llm_client=client, cache_dir=tmp_path / "analysis-cache")
+    first_call_count = client.calls
+    second = analyze_video_items(videos, llm_client=client, cache_dir=tmp_path / "analysis-cache")
+
+    assert first_call_count == 2
+    assert client.calls == first_call_count
+    assert first.analysis_metadata["analysis_cache"]["observation_misses"] == 1
+    assert second.analysis_metadata["analysis_cache"]["observation_hits"] == 1
+    assert second.analysis_metadata["analysis_cache"]["synthesis_hits"] == 1
+
+
+def test_media_feature_components_do_not_turn_failures_into_zero_values(tmp_path, monkeypatch):
+    from douyin_style_profiler import media_features
+
+    source = Path(tmp_path) / "sample.mp4"
+    source.write_bytes(b"video")
+    monkeypatch.setattr(media_features, "_binary", lambda *args, **kwargs: "ffmpeg")
+    probe_result = {
+        "format": {"duration": 10},
+        "streams": [
+            {"codec_type": "video", "width": 720, "height": 1280, "avg_frame_rate": "30/1"},
+            {"codec_type": "audio"},
+        ],
+    }
+    monkeypatch.setattr(media_features, "_probe_media", lambda *args, **kwargs: probe_result)
+    monkeypatch.setattr(media_features, "_probe_media_with_ffmpeg", lambda *args, **kwargs: probe_result)
+    monkeypatch.setattr(
+        media_features,
+        "_detect_scene_times",
+        lambda *args, **kwargs: {"status": "failed", "error": "filter error", "timestamps": []},
+    )
+    monkeypatch.setattr(
+        media_features,
+        "_detect_silence_ranges",
+        lambda *args, **kwargs: {"status": "success", "ranges": []},
+    )
+    monkeypatch.setattr(
+        media_features,
+        "_sample_ocr",
+        lambda *args, **kwargs: {"status": "unavailable", "reason": "not installed"},
+    )
+
+    result = media_features.extract_media_features(source)
+
+    assert result["status"] == "partial"
+    assert result["scene_detection"]["status"] == "failed"
+    assert "scene_detection" in result["failed_components"]
+    assert result["silence_detection"]["status"] == "success"

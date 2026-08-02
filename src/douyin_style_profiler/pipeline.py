@@ -575,5 +575,6 @@ async def run_profile_pipeline(
         "json": outputs["style_profile"],
         "report": outputs["style_report"],
         "prompt": outputs["style_prompt"],
+        "quality": outputs["style_quality"],
         **outputs,
     }

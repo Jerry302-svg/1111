@@ -371,6 +371,7 @@ def collect_sample_observations(
     cache_stats = {
         "observation_hits": 0,
         "observation_misses": 0,
+        "observation_retries": 0,
         "synthesis_hits": 0,
         "synthesis_misses": 0,
     }
@@ -397,6 +398,19 @@ def collect_sample_observations(
                     segments=list(sample.get("segments") or []),
                 )
                 cache_stats["observation_misses"] += 1
+                if not parsed["observations"]:
+                    retry_messages = build_sample_observation_prompt(sample)
+                    retry_messages[0]["content"] += (
+                        " 上一次输出没有通过逐字证据校验；这次只选择输入中连续出现的短句作为 evidence。"
+                    )
+                    retried_raw = llm_client.complete(retry_messages, temperature=0.0, max_tokens=1200)
+                    parsed = parse_sample_observation(
+                        retried_raw,
+                        sample_id=sample_id,
+                        source_text=str(sample.get("text") or ""),
+                        segments=list(sample.get("segments") or []),
+                    )
+                    cache_stats["observation_retries"] += 1
                 if parsed["observations"] and cache_path:
                     _write_cache(cache_path, parsed)
             if parsed["observations"]:

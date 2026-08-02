@@ -1,3 +1,3 @@
 """Douyin benchmark account style profiler."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

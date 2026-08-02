@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.0] - 2026-08-02
+
+### Added
+
+- Automatic `style_quality.json` output with deterministic pass/fail checks and evidence coverage metrics.
+- One controlled retry when an LLM observation fails exact-quote grounding, with retry counts in report metadata.
+
+### Changed
+
+- Markdown reports show quality-gate status, sample-level evidence coverage, and evidence-extraction retries.
+- Standalone `analyze` runs now reuse the same persistent LLM cache as the end-to-end pipeline.
+
 ## [0.4.0] - 2026-07-27
 
 ### Added

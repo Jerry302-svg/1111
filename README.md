@@ -15,6 +15,7 @@
 - 先逐样本提取可逐字核对的证据，再聚合账号稳定模式；稀疏 JSON 会修复并重新校验。
 - 每完成一条转写就写入原子检查点，并用参数指纹阻止跨账号错误续跑。
 - 内置离线质量门禁，便于在更换模型或提示词后做回归测试。
+- 每次分析自动输出质量门禁结果；逐字证据首次不合格时会用更严格约束重试一次。
 - 输出：
   - `profile_videos.json`
   - `transcripts.json`
@@ -22,6 +23,7 @@
   - `style_profile.json`
   - `style_report.md`
   - `style_prompt.txt`
+  - `style_quality.json`
 
 ## 10 个风格模块
 
@@ -250,6 +252,12 @@ python -m douyin_style_profiler analyze \
 
 报告顶部的“证据质量”会显示转写覆盖率和分析模式。没有成功转写时，工具只分析标题、选题包装和描述中明确出现的信息，不再推断真实口播句长、停顿或情绪曲线。
 
+### 0.5 自动质量门禁和证据修复
+
+每次 `analyze` 或 `run` 都会生成 `style_quality.json`，记录必填模块、证据落地率、样本证据覆盖率和高风险生成建议检查。Markdown 报告顶部会直接显示“通过”或“需要复核”，无需再手动判断报告是否可用。
+
+当模型第一次返回的引文无法在原始样本中逐字找到时，工具会用零温度和更严格的引文约束重试一次。重试仍不合格就丢弃该观察，不会把无法核对的内容写进报告。
+
 ### 0.4 稳定续跑和分析缓存
 
 启用 LLM 时，逐样本观察和最终综合报告会缓存在输出目录的 `.analysis_cache/` 中。缓存键包含证据内容、提示词版本、服务商和模型，不保存 API Key；相同输入重跑时可直接复用，文本、模型或提示词版本变化后会自动失效。
@@ -316,6 +324,7 @@ outputs/
   style_profile.json
   style_report.md
   style_prompt.txt
+  style_quality.json
 ```
 
 FunASR 首次转写前会先搜索用户已有的 ModelScope 缓存，例如 `~/.cache/modelscope/`、`~/.modelscope/`、Windows 原生的 `%USERPROFILE%\.cache\modelscope\`、WSL 里的 `/mnt/c/Users/<用户名>/.cache/modelscope/`，以及项目内 `models/modelscope/`。只有找不到可用模型时，才会下载到项目内 `models/modelscope/`。模型文件不建议提交到 GitHub。

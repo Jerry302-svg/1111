@@ -4,6 +4,7 @@ from pathlib import Path
 from douyin_style_profiler.analyzer import analyze_video_items, parse_sample_observation, sanitize_generation_tips
 from douyin_style_profiler.media import _timestamp_segments, evaluate_transcript_quality
 from douyin_style_profiler.privacy import sanitize_profile_payload
+from douyin_style_profiler.reports import write_outputs
 from douyin_style_profiler.schemas import STYLE_MODULE_KEYS, VideoItem
 from douyin_style_profiler.templates import audit_generated_script
 
@@ -202,6 +203,62 @@ def test_llm_analysis_cache_reuses_observations_and_final_synthesis(tmp_path):
     assert first.analysis_metadata["analysis_cache"]["observation_misses"] == 1
     assert second.analysis_metadata["analysis_cache"]["observation_hits"] == 1
     assert second.analysis_metadata["analysis_cache"]["synthesis_hits"] == 1
+
+
+def test_observation_extraction_retries_once_when_first_quote_is_not_grounded(tmp_path):
+    complete = {"summary": "先给判断，再拆步骤", "generation_tips": ["保持原创"]}
+    for key in STYLE_MODULE_KEYS:
+        if key != "generation_tips":
+            complete[key] = {"pattern": key, "evidence_sample_ids": ["S1"]}
+
+    class RetryClient:
+        class Config:
+            normalized_provider = "fake"
+            model = "retry-model"
+
+        config = Config()
+
+        def __init__(self):
+            self.observation_calls = 0
+
+        def complete(self, messages, temperature=0.2, max_tokens=5000):
+            if "逐样本证据提取器" in messages[0]["content"]:
+                self.observation_calls += 1
+                evidence = "输入里没有的句子" if self.observation_calls == 1 else "先告诉你结果"
+                return json.dumps(
+                    {
+                        "sample_id": "S1",
+                        "observations": [
+                            {"dimension": "hook", "claim": "结果前置", "evidence": evidence}
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(complete, ensure_ascii=False)
+
+    client = RetryClient()
+    profile = analyze_video_items(
+        [VideoItem(url="https://example.com/1", transcript="先告诉你结果，再解释原因。")],
+        llm_client=client,
+        cache_dir=tmp_path / "analysis-cache",
+    )
+
+    assert client.observation_calls == 2
+    assert profile.analysis_metadata["observation_count"] == 1
+    assert profile.analysis_metadata["analysis_cache"]["observation_retries"] == 1
+
+
+def test_write_outputs_includes_machine_readable_quality_report(tmp_path):
+    profile = analyze_video_items(
+        [VideoItem(url="https://example.com/1", transcript="先告诉你结果，再解释原因。")]
+    )
+
+    outputs = write_outputs(profile, tmp_path)
+    quality = json.loads(Path(outputs["style_quality"]).read_text(encoding="utf-8"))
+
+    assert quality["passed"] is True
+    assert quality["metrics"]["evidence_sample_count"] == 1
+    assert "自动质量门禁：通过" in Path(outputs["style_report"]).read_text(encoding="utf-8")
 
 
 def test_media_feature_components_do_not_turn_failures_into_zero_values(tmp_path, monkeypatch):

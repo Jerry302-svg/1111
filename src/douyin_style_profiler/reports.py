@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from .schemas import StyleProfile
 from .privacy import sanitize_profile_payload
+from .quality import evaluate_style_profile
 
 
 SECTION_TITLES = [
@@ -22,6 +23,8 @@ SECTION_TITLES = [
 
 
 def render_markdown_report(profile: StyleProfile) -> str:
+    quality_result = evaluate_style_profile(profile.to_dict())
+    quality_metrics = quality_result["metrics"]
     media_features = [
         item.get("media_features") or {}
         for item in profile.evidence_index
@@ -39,10 +42,12 @@ def render_markdown_report(profile: StyleProfile) -> str:
         "",
         "## 证据质量",
         "",
+        f"- 自动质量门禁：{'通过' if quality_result['passed'] else '需要复核'}",
         f"- 分析模式：{_analysis_mode_label(profile.analysis_mode)}（{profile.analysis_mode}）",
         f"- 转写覆盖率：{profile.transcript_coverage:.0%}",
         f"- 生成方式：{profile.analysis_metadata.get('generator', 'unknown')}",
         f"- 已校验逐字证据：{profile.analysis_metadata.get('observation_count', 0)} 条",
+        f"- 样本证据覆盖率：{quality_metrics['observation_sample_coverage']:.0%}",
         f"- 带时间戳样本：{sum(bool(item.get('timestamp_segment_count')) for item in profile.evidence_index)} 条",
         f"- 媒体特征：完整 {media_success} 条，部分可用 {media_partial} 条",
     ]
@@ -56,6 +61,7 @@ def render_markdown_report(profile: StyleProfile) -> str:
     if cache_stats:
         lines.append(
             f"- 分析缓存：复用观察 {cache_stats.get('observation_hits', 0)} 条，"
+            f"证据重试 {cache_stats.get('observation_retries', 0)} 次，"
             f"复用综合报告 {cache_stats.get('synthesis_hits', 0)} 次"
         )
     lines.append("")
@@ -188,13 +194,19 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_expor
     profile_json = target / "style_profile.json"
     report_md = target / "style_report.md"
     prompt_txt = target / "style_prompt.txt"
+    quality_json = target / "style_quality.json"
     profile_json.write_text(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     report_md.write_text(render_markdown_report(profile), encoding="utf-8")
     prompt_txt.write_text(render_style_prompt(profile), encoding="utf-8")
+    quality_json.write_text(
+        json.dumps(evaluate_style_profile(profile.to_dict()), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     outputs = {
         "style_profile": str(profile_json),
         "style_report": str(report_md),
         "style_prompt": str(prompt_txt),
+        "style_quality": str(quality_json),
     }
     if redact_export:
         safe_payload = sanitize_profile_payload(profile.to_dict())

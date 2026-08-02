@@ -185,6 +185,7 @@ def main() -> None:
             llm_client=llm_client,
             sample_limit=args.sample_limit,
             min_transcript_chars=args.min_transcript_chars,
+            cache_dir=Path(args.output_dir) / ".analysis_cache",
         )
         outputs = write_outputs(profile, args.output_dir, redact_export=args.redact_export)
         _print_outputs(outputs)

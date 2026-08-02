@@ -23,6 +23,17 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(observation, dict)
     ]
     observations = [item for item, _ in observation_sources]
+    observed_sample_count = len(
+        [
+            sample
+            for sample in evidence_index
+            if isinstance(sample, dict) and bool(sample.get("validated_observations"))
+        ]
+    )
+    evidence_sample_count = len([sample for sample in evidence_index if isinstance(sample, dict)])
+    observation_coverage = (
+        round(observed_sample_count / evidence_sample_count, 3) if evidence_sample_count else 0.0
+    )
     grounded = [
         item
         for item, source in observation_sources
@@ -64,6 +75,7 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "required_fields_complete": completeness == 1.0,
         "all_observations_grounded": grounded_rate == 1.0,
         "llm_has_validated_observations": llm_has_validated_observations,
+        "llm_observation_coverage_sufficient": generator != "llm" or observation_coverage >= 0.5,
         "metadata_mode_is_honest": unsupported_speech_claims == 0,
         "script_templates_available": bool(data.get("script_templates")),
         "generation_tips_avoid_identity_copying": not identity_copy_tips,
@@ -75,6 +87,9 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "metrics": {
             "required_field_rate": completeness,
             "validated_observation_count": len(observations),
+            "evidence_sample_count": evidence_sample_count,
+            "observed_sample_count": observed_sample_count,
+            "observation_sample_coverage": observation_coverage,
             "grounded_observation_rate": grounded_rate,
             "unsupported_speech_claims": unsupported_speech_claims,
             "transcript_coverage": float(data.get("transcript_coverage") or 0.0),

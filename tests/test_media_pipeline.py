@@ -245,9 +245,17 @@ class MediaPipelineTest(unittest.TestCase):
             self.assertTrue(Path(outputs["profile_videos"]).exists())
             self.assertTrue(Path(outputs["transcripts"]).exists())
             self.assertTrue(Path(outputs["json"]).exists())
+            self.assertTrue(Path(outputs["quality"]).exists())
             transcripts = json.loads(Path(outputs["transcripts"]).read_text(encoding="utf-8"))
+            manifest = json.loads(Path(outputs["manifest"]).read_text(encoding="utf-8"))
             self.assertEqual(len(transcripts), 2)
             self.assertEqual(transcripts[0]["transcript"], "第一条 的完整转写。")
+            self.assertTrue(manifest["stages"]["analyze"]["quality_gate_passed"])
+            self.assertEqual(manifest["stages"]["analyze"]["failed_quality_checks"], [])
+            self.assertTrue(
+                {"style_profile", "style_report", "style_prompt", "style_quality"}
+                <= set(manifest["artifact_hashes"])
+            )
 
     def test_run_profile_pipeline_resume_reuses_existing_transcripts_and_filters_samples(self):
         from douyin_style_profiler.pipeline import run_profile_pipeline

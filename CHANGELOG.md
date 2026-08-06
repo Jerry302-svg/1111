@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.6.0] - 2026-08-06
+
+### Added
+
+- Actionable recommendations and failed-check identifiers in every automatic quality result.
+- Final artifact hashes for the profile, Markdown report, prompt, and quality report in completed manifests.
+
+### Changed
+
+- Markdown reports show concrete repair actions when the quality gate needs review.
+- Analysis-stage manifests now record the quality result for audit and resume diagnostics.
+
 ## [0.5.0] - 2026-08-02
 
 ### Added

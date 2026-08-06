@@ -16,6 +16,7 @@
 - 每完成一条转写就写入原子检查点，并用参数指纹阻止跨账号错误续跑。
 - 内置离线质量门禁，便于在更换模型或提示词后做回归测试。
 - 每次分析自动输出质量门禁结果；逐字证据首次不合格时会用更严格约束重试一次。
+- 质量不合格时直接列出失败检查和修复动作，完整流程会校验最终报告文件哈希。
 - 输出：
   - `profile_videos.json`
   - `transcripts.json`
@@ -252,6 +253,12 @@ python -m douyin_style_profiler analyze \
 
 报告顶部的“证据质量”会显示转写覆盖率和分析模式。没有成功转写时，工具只分析标题、选题包装和描述中明确出现的信息，不再推断真实口播句长、停顿或情绪曲线。
 
+### 0.6 可执行质量诊断和产物追踪
+
+`style_quality.json` 不再只有通过/失败布尔值，还会输出 `failed_checks` 和中文 `recommendations`。Markdown 报告会在门禁失败时直接列出应补证据、删越界结论或重做模板等动作。
+
+完整流程完成后，`run_manifest.json` 会记录 `style_profile.json`、`style_report.md`、`style_prompt.txt` 和 `style_quality.json` 的内容哈希，并在分析阶段保存质量门禁状态，便于发现报告被覆盖或结果未经复核。
+
 ### 0.5 自动质量门禁和证据修复
 
 每次 `analyze` 或 `run` 都会生成 `style_quality.json`，记录必填模块、证据落地率、样本证据覆盖率和高风险生成建议检查。Markdown 报告顶部会直接显示“通过”或“需要复核”，无需再手动判断报告是否可用。
@@ -296,7 +303,7 @@ python -m douyin_style_profiler audit-script \
 python -m douyin_style_profiler evaluate --input outputs/style_profile/style_profile.json
 ```
 
-它会检查必填模块完整率、逐字证据有效率，以及仅标题模式下是否出现了无依据的口播判断。发布新版本或更换 LLM 时，建议用同一份脱敏输入连续运行三次；详细标准见 `evals/README.md`。
+它会检查必填模块完整率、逐字证据有效率，以及仅标题模式下是否出现了无依据的口播判断；未通过时会返回对应修复建议。发布新版本或更换 LLM 时，建议用同一份脱敏输入连续运行三次；详细标准见 `evals/README.md`。
 
 ## 环境自检
 

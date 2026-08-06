@@ -221,6 +221,12 @@ def test_offline_quality_gate_rejects_llm_report_without_validated_observations(
     assert result["passed"] is False
     assert result["checks"]["llm_has_validated_observations"] is False
     assert result["metrics"]["validated_observation_count"] == 0
+    assert "llm_has_validated_observations" in result["failed_checks"]
+    assert any("逐字校验" in item for item in result["recommendations"])
+
+    profile.analysis_metadata["generator"] = "llm"
+    markdown = render_markdown_report(profile)
+    assert "质量修复建议" in markdown
 
 
 def test_offline_quality_gate_rechecks_observation_against_source_excerpt():

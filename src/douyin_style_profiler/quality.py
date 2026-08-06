@@ -6,6 +6,16 @@ from .schemas import STYLE_MODULE_KEYS
 
 
 SPEECH_ONLY_KEYS = ("expression_style", "cta", "emotion_analysis", "signature_mark")
+CHECK_RECOMMENDATIONS = {
+    "required_fields_complete": "补齐摘要和 10 个风格模块后再使用报告。",
+    "all_observations_grounded": "删除无法在原始摘录中逐字找到的证据，或重新提取对应样本。",
+    "llm_has_validated_observations": "至少保留一条通过逐字校验的模型观察。",
+    "llm_observation_coverage_sufficient": "补充或重试证据提取，使至少一半样本拥有可回溯观察。",
+    "metadata_mode_is_honest": "仅标题模式下不要推断口播句式、停顿、语速或情绪曲线。",
+    "script_templates_available": "根据已验证结构重新生成至少一个可复用脚本模板。",
+    "generation_tips_avoid_identity_copying": "移除照搬昵称、身份、口头禅或原句的建议。",
+    "generation_tips_avoid_sensitive_collection": "移除索要聊天记录、流水、电话等敏感材料的建议。",
+}
 
 
 def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -81,9 +91,12 @@ def evaluate_style_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "generation_tips_avoid_identity_copying": not identity_copy_tips,
         "generation_tips_avoid_sensitive_collection": not unsafe_generation_tips,
     }
+    failed_checks = [key for key, passed in checks.items() if not passed]
     return {
         "passed": all(checks.values()),
         "checks": checks,
+        "failed_checks": failed_checks,
+        "recommendations": [CHECK_RECOMMENDATIONS[key] for key in failed_checks],
         "metrics": {
             "required_field_rate": completeness,
             "validated_observation_count": len(observations),

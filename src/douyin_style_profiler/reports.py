@@ -64,6 +64,10 @@ def render_markdown_report(profile: StyleProfile) -> str:
             f"证据重试 {cache_stats.get('observation_retries', 0)} 次，"
             f"复用综合报告 {cache_stats.get('synthesis_hits', 0)} 次"
         )
+    if not quality_result["passed"]:
+        lines.append("- 质量修复建议：")
+        for recommendation in quality_result["recommendations"]:
+            lines.append(f"  - {recommendation}")
     lines.append("")
     lines.extend(_render_next_actions(profile))
     lines.append("")

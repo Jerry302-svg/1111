@@ -10,6 +10,7 @@ from .analyzer import analyze_video_items
 from .collector import collect_profile_topn, load_video_items, save_video_items
 from .llm import LLMClient
 from .media import collect_and_download_profile, download_video_items, transcribe_video_items
+from .quality import evaluate_style_profile
 from .reports import write_outputs
 from .schemas import VideoItem
 
@@ -80,6 +81,10 @@ def write_run_manifest(
             for name, filename in (
                 ("profile_videos", "profile_videos.json"),
                 ("transcripts", "transcripts.json"),
+                ("style_profile", "style_profile.json"),
+                ("style_report", "style_report.md"),
+                ("style_prompt", "style_prompt.txt"),
+                ("style_quality", "style_quality.json"),
             )
             if (Path(root) / filename).exists()
         },
@@ -547,6 +552,7 @@ async def run_profile_pipeline(
         min_transcript_chars=min_transcript_chars,
         cache_dir=root / ".analysis_cache",
     )
+    quality_result = evaluate_style_profile(profile.to_dict())
     stages["analyze"] = {
         "status": "completed",
         "analysis_mode": profile.analysis_mode,
@@ -565,6 +571,8 @@ async def run_profile_pipeline(
         ),
         "llm_metrics": profile.analysis_metadata.get("llm_metrics") or {},
         "cache": profile.analysis_metadata.get("analysis_cache") or {},
+        "quality_gate_passed": quality_result["passed"],
+        "failed_quality_checks": quality_result["failed_checks"],
     }
     outputs = write_outputs(profile, root, redact_export=redact_export)
     manifest_path = checkpoint(items, status="completed")

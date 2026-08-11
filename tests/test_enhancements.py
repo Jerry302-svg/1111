@@ -253,12 +253,15 @@ def test_write_outputs_includes_machine_readable_quality_report(tmp_path):
         [VideoItem(url="https://example.com/1", transcript="先告诉你结果，再解释原因。")]
     )
 
-    outputs = write_outputs(profile, tmp_path)
+    outputs = write_outputs(profile, tmp_path, redact_export=True)
     quality = json.loads(Path(outputs["style_quality"]).read_text(encoding="utf-8"))
 
     assert quality["passed"] is True
     assert quality["metrics"]["evidence_sample_count"] == 1
     assert "自动质量门禁：通过" in Path(outputs["style_report"]).read_text(encoding="utf-8")
+    assert Path(outputs["share_profile"]).is_file()
+    assert Path(outputs["share_report"]).is_file()
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_media_feature_components_do_not_turn_failures_into_zero_values(tmp_path, monkeypatch):

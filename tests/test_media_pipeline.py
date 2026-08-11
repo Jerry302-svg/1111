@@ -239,6 +239,7 @@ class MediaPipelineTest(unittest.TestCase):
                     collector=fake_collector,
                     downloader=fake_downloader,
                     transcriber=fake_transcriber,
+                    redact_export=True,
                 )
             )
 
@@ -253,9 +254,24 @@ class MediaPipelineTest(unittest.TestCase):
             self.assertTrue(manifest["stages"]["analyze"]["quality_gate_passed"])
             self.assertEqual(manifest["stages"]["analyze"]["failed_quality_checks"], [])
             self.assertTrue(
-                {"style_profile", "style_report", "style_prompt", "style_quality"}
+                {
+                    "style_profile",
+                    "style_report",
+                    "style_prompt",
+                    "style_quality",
+                    "share_profile",
+                    "share_report",
+                }
                 <= set(manifest["artifact_hashes"])
             )
+            verification = pipeline.verify_run_manifest(outputs["manifest"])
+            self.assertTrue(verification["passed"])
+            self.assertTrue(verification["quality_gate_passed"])
+
+            Path(outputs["report"]).write_text("tampered", encoding="utf-8")
+            verification = pipeline.verify_run_manifest(outputs["manifest"])
+            self.assertFalse(verification["passed"])
+            self.assertIn("产物哈希不匹配：style_report.md", verification["errors"])
 
     def test_run_profile_pipeline_resume_reuses_existing_transcripts_and_filters_samples(self):
         from douyin_style_profiler.pipeline import run_profile_pipeline

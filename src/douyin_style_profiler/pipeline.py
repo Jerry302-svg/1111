@@ -20,6 +20,22 @@ Downloader = Callable[[Iterable[VideoItem], str | Path, str | Path, bool], List[
 Transcriber = Callable[[Iterable[VideoItem]], List[VideoItem]]
 
 RUN_MANIFEST_SCHEMA_VERSION = 2
+RUN_ARTIFACT_FILES = {
+    "profile_videos": "profile_videos.json",
+    "transcripts": "transcripts.json",
+    "style_profile": "style_profile.json",
+    "style_report": "style_report.md",
+    "style_prompt": "style_prompt.txt",
+    "style_quality": "style_quality.json",
+    "share_profile": "style_profile.share.json",
+    "share_report": "style_report.share.md",
+}
+REQUIRED_COMPLETED_ARTIFACTS = (
+    "style_profile",
+    "style_report",
+    "style_prompt",
+    "style_quality",
+)
 STAGE_PARAMETER_KEYS = {
     "collect": ("profile_url", "top_n", "sample_strategy"),
     "download": ("profile_url", "top_n", "sample_strategy", "download", "keep_video"),
@@ -78,14 +94,7 @@ def write_run_manifest(
         "items": [_manifest_item(item) for item in items],
         "artifact_hashes": {
             name: _file_hash(Path(root) / filename)
-            for name, filename in (
-                ("profile_videos", "profile_videos.json"),
-                ("transcripts", "transcripts.json"),
-                ("style_profile", "style_profile.json"),
-                ("style_report", "style_report.md"),
-                ("style_prompt", "style_prompt.txt"),
-                ("style_quality", "style_quality.json"),
-            )
+            for name, filename in RUN_ARTIFACT_FILES.items()
             if (Path(root) / filename).exists()
         },
     }
@@ -114,6 +123,85 @@ def _file_hash(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()[:16]
+
+
+def verify_run_manifest(
+    path: str | Path,
+    *,
+    require_quality_pass: bool = True,
+) -> Dict[str, Any]:
+    target = Path(path)
+    if target.is_dir():
+        target = target / "run_manifest.json"
+    errors: List[str] = []
+    warnings: List[str] = []
+    verified_artifacts: List[str] = []
+    try:
+        manifest = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            "passed": False,
+            "manifest": str(target),
+            "schema_version": None,
+            "status": "unreadable",
+            "quality_gate_passed": False,
+            "verified_artifacts": [],
+            "warnings": [],
+            "errors": [f"无法读取运行清单：{exc}"],
+        }
+    if not isinstance(manifest, dict):
+        errors.append("运行清单必须是 JSON 对象")
+        manifest = {}
+    schema_version = manifest.get("artifact_schema_version")
+    if schema_version != RUN_MANIFEST_SCHEMA_VERSION:
+        errors.append(
+            f"运行清单版本不兼容：期望 {RUN_MANIFEST_SCHEMA_VERSION}，实际 {schema_version!r}"
+        )
+    status = str(manifest.get("status") or "unknown")
+    if status != "completed":
+        errors.append(f"运行尚未完成：status={status}")
+    artifact_hashes = manifest.get("artifact_hashes")
+    if not isinstance(artifact_hashes, dict):
+        errors.append("运行清单缺少 artifact_hashes")
+        artifact_hashes = {}
+    for name in REQUIRED_COMPLETED_ARTIFACTS:
+        if not artifact_hashes.get(name):
+            errors.append(f"缺少核心产物哈希：{name}")
+    for name, expected_hash in artifact_hashes.items():
+        filename = RUN_ARTIFACT_FILES.get(name)
+        if not filename:
+            warnings.append(f"跳过未知产物：{name}")
+            continue
+        if not expected_hash:
+            errors.append(f"产物哈希为空：{name}")
+            continue
+        artifact_path = target.parent / filename
+        actual_hash = _file_hash(artifact_path)
+        if not actual_hash:
+            errors.append(f"产物不存在：{filename}")
+        elif actual_hash != expected_hash:
+            errors.append(f"产物哈希不匹配：{filename}")
+        else:
+            verified_artifacts.append(name)
+    quality_gate_passed = False
+    quality_path = target.parent / RUN_ARTIFACT_FILES["style_quality"]
+    try:
+        quality_result = json.loads(quality_path.read_text(encoding="utf-8"))
+        quality_gate_passed = bool(quality_result.get("passed"))
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        errors.append(f"无法读取质量报告：{exc}")
+    if require_quality_pass and not quality_gate_passed:
+        errors.append("质量门禁未通过")
+    return {
+        "passed": not errors,
+        "manifest": str(target),
+        "schema_version": schema_version,
+        "status": status,
+        "quality_gate_passed": quality_gate_passed,
+        "verified_artifacts": sorted(verified_artifacts),
+        "warnings": warnings,
+        "errors": errors,
+    }
 
 
 def _pipeline_parameters(

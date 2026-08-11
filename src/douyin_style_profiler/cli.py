@@ -11,7 +11,7 @@ from .collector import collect_profile_topn, load_video_items, save_douyin_login
 from .diagnostics import diagnostics_has_errors, format_diagnostics, run_diagnostics
 from .llm import LLMClient, load_dotenv
 from .media import collect_and_download_profile, transcribe_video_items
-from .pipeline import run_profile_pipeline, write_transcripts
+from .pipeline import run_profile_pipeline, verify_run_manifest, write_transcripts
 from .quality import evaluate_style_profile
 from .reports import write_outputs
 from .schemas import StyleProfile
@@ -97,6 +97,10 @@ def main() -> None:
 
     evaluate = subparsers.add_parser("evaluate", help="对已生成的 style_profile.json 做离线质量检查")
     evaluate.add_argument("--input", required=True, help="style_profile.json 路径")
+
+    verify = subparsers.add_parser("verify-run", help="验收整次运行的产物哈希和质量门禁")
+    verify.add_argument("--manifest", default="outputs/style_profile/run_manifest.json", help="run_manifest.json 路径")
+    verify.add_argument("--allow-quality-review", action="store_true", help="只校验产物完整性，允许质量门禁处于待复核状态")
 
     audit_script = subparsers.add_parser("audit-script", help="检查仿写脚本是否符合风格约束并避免照抄")
     audit_script.add_argument("--profile", required=True, help="style_profile.json 路径")
@@ -193,6 +197,15 @@ def main() -> None:
     if args.command == "evaluate":
         data = json.loads(Path(args.input).read_text(encoding="utf-8"))
         result = evaluate_style_profile(data)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["passed"]:
+            raise SystemExit(1)
+        return
+    if args.command == "verify-run":
+        result = verify_run_manifest(
+            args.manifest,
+            require_quality_pass=not args.allow_quality_review,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["passed"]:
             raise SystemExit(1)

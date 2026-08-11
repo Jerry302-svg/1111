@@ -199,12 +199,12 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_expor
     report_md = target / "style_report.md"
     prompt_txt = target / "style_prompt.txt"
     quality_json = target / "style_quality.json"
-    profile_json.write_text(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    report_md.write_text(render_markdown_report(profile), encoding="utf-8")
-    prompt_txt.write_text(render_style_prompt(profile), encoding="utf-8")
-    quality_json.write_text(
+    _write_text_atomic(profile_json, json.dumps(profile.to_dict(), ensure_ascii=False, indent=2))
+    _write_text_atomic(report_md, render_markdown_report(profile))
+    _write_text_atomic(prompt_txt, render_style_prompt(profile))
+    _write_text_atomic(
+        quality_json,
         json.dumps(evaluate_style_profile(profile.to_dict()), ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     outputs = {
         "style_profile": str(profile_json),
@@ -217,11 +217,17 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_expor
         safe_profile = StyleProfile(**safe_payload)
         safe_json = target / "style_profile.share.json"
         safe_report = target / "style_report.share.md"
-        safe_json.write_text(json.dumps(safe_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        safe_report.write_text(render_markdown_report(safe_profile), encoding="utf-8")
+        _write_text_atomic(safe_json, json.dumps(safe_payload, ensure_ascii=False, indent=2))
+        _write_text_atomic(safe_report, render_markdown_report(safe_profile))
         outputs["share_profile"] = str(safe_json)
         outputs["share_report"] = str(safe_report)
     return outputs
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    temp = path.with_suffix(f"{path.suffix}.tmp")
+    temp.write_text(content, encoding="utf-8")
+    temp.replace(path)
 
 
 def _format_timestamp_range(start_ms: Any, end_ms: Any) -> str:

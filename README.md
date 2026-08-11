@@ -305,6 +305,15 @@ python -m douyin_style_profiler evaluate --input outputs/style_profile/style_pro
 
 它会检查必填模块完整率、逐字证据有效率，以及仅标题模式下是否出现了无依据的口播判断；未通过时会返回对应修复建议。发布新版本或更换 LLM 时，建议用同一份脱敏输入连续运行三次；详细标准见 `evals/README.md`。
 
+需要验收整次运行时，使用 manifest 一次检查运行状态、核心产物哈希和质量门禁：
+
+```bash
+python -m douyin_style_profiler verify-run \
+  --manifest outputs/style_profile/run_manifest.json
+```
+
+命令通过时退出码为 0；产物缺失、被覆盖、运行未完成或质量门禁未通过时退出码为 1。只想核对文件完整性、允许报告进入人工复核时，可增加 `--allow-quality-review`。
+
 ## 环境自检
 
 如果不确定本机环境是否准备好，可以先运行：

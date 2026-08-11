@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.7.0] - 2026-08-11
+
+### Added
+
+- A `verify-run` command that checks completed-run status, core artifact hashes, and the quality gate in one offline acceptance step.
+
+### Changed
+
+- Final JSON, Markdown, prompt, quality, and redacted-share outputs are written atomically to avoid partial reports after interruption.
+
 ## [0.6.0] - 2026-08-06
 
 ### Added

@@ -312,7 +312,7 @@ python -m douyin_style_profiler verify-run \
   --manifest outputs/style_profile/run_manifest.json
 ```
 
-命令通过时退出码为 0；产物缺失、被覆盖、运行未完成或质量门禁未通过时退出码为 1。只想核对文件完整性、允许报告进入人工复核时，可增加 `--allow-quality-review`。
+命令通过时退出码为 0；产物缺失、被覆盖、运行未完成或质量门禁未通过时退出码为 1。它还会核对总参数与各阶段参数指纹、顶层运行参数、视频/转写条目数量，以及 manifest 与质量报告中的门禁状态，避免旧清单和新产物被误当成同一次运行。结果中的 `verified_checks` 会列出已通过的语义检查。只想核对完整性、允许报告进入人工复核时，可增加 `--allow-quality-review`。
 
 ## 环境自检
 

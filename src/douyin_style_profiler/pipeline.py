@@ -31,6 +31,8 @@ RUN_ARTIFACT_FILES = {
     "share_report": "style_report.share.md",
 }
 REQUIRED_COMPLETED_ARTIFACTS = (
+    "profile_videos",
+    "transcripts",
     "style_profile",
     "style_report",
     "style_prompt",
@@ -146,6 +148,7 @@ def verify_run_manifest(
             "status": "unreadable",
             "quality_gate_passed": False,
             "verified_artifacts": [],
+            "verified_checks": [],
             "warnings": [],
             "errors": [f"无法读取运行清单：{exc}"],
         }
@@ -160,6 +163,34 @@ def verify_run_manifest(
     status = str(manifest.get("status") or "unknown")
     if status != "completed":
         errors.append(f"运行尚未完成：status={status}")
+    verified_checks: List[str] = []
+    parameters = manifest.get("parameters")
+    if not isinstance(parameters, dict):
+        errors.append("运行清单缺少有效的 parameters")
+        parameters = {}
+    elif manifest.get("parameter_hash") != _parameter_hash(parameters):
+        errors.append("总参数指纹不匹配")
+    else:
+        verified_checks.append("parameter_hash")
+    stage_parameter_hashes = manifest.get("stage_parameter_hashes")
+    if not isinstance(stage_parameter_hashes, dict):
+        errors.append("运行清单缺少 stage_parameter_hashes")
+    else:
+        invalid_stages = [
+            stage
+            for stage in STAGE_PARAMETER_KEYS
+            if stage_parameter_hashes.get(stage) != _stage_parameter_hash(parameters, stage)
+        ]
+        if invalid_stages:
+            errors.append(f"阶段参数指纹不匹配：{', '.join(invalid_stages)}")
+        else:
+            verified_checks.append("stage_parameter_hashes")
+    if manifest.get("profile_url") != parameters.get("profile_url"):
+        errors.append("顶层 profile_url 与 parameters 不一致")
+    if manifest.get("top_n") != parameters.get("top_n"):
+        errors.append("顶层 top_n 与 parameters 不一致")
+    if not any(error.startswith("顶层") for error in errors):
+        verified_checks.append("run_parameters")
     artifact_hashes = manifest.get("artifact_hashes")
     if not isinstance(artifact_hashes, dict):
         errors.append("运行清单缺少 artifact_hashes")
@@ -183,13 +214,56 @@ def verify_run_manifest(
             errors.append(f"产物哈希不匹配：{filename}")
         else:
             verified_artifacts.append(name)
+    manifest_items = manifest.get("items")
+    if not isinstance(manifest_items, list):
+        errors.append("运行清单缺少有效的 items")
+    else:
+        collection_counts_valid = True
+        for name in ("profile_videos", "transcripts"):
+            if name not in verified_artifacts:
+                collection_counts_valid = False
+                continue
+            filename = RUN_ARTIFACT_FILES[name]
+            try:
+                collection = json.loads((target.parent / filename).read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError) as exc:
+                errors.append(f"无法读取集合产物 {filename}：{exc}")
+                collection_counts_valid = False
+                continue
+            if not isinstance(collection, list):
+                errors.append(f"集合产物格式无效：{filename}")
+                collection_counts_valid = False
+            elif len(collection) != len(manifest_items):
+                errors.append(
+                    f"产物条目数不匹配：{filename}={len(collection)}，manifest={len(manifest_items)}"
+                )
+                collection_counts_valid = False
+        if collection_counts_valid:
+            verified_checks.append("item_counts")
     quality_gate_passed = False
+    quality_state_valid = False
     quality_path = target.parent / RUN_ARTIFACT_FILES["style_quality"]
     try:
         quality_result = json.loads(quality_path.read_text(encoding="utf-8"))
-        quality_gate_passed = bool(quality_result.get("passed"))
+        if not isinstance(quality_result, dict) or not isinstance(
+            quality_result.get("passed"), bool
+        ):
+            errors.append("质量报告缺少布尔 passed 状态")
+        else:
+            quality_gate_passed = quality_result["passed"]
+            quality_state_valid = True
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         errors.append(f"无法读取质量报告：{exc}")
+    stages = manifest.get("stages")
+    analyze_stage = stages.get("analyze") if isinstance(stages, dict) else None
+    if not isinstance(analyze_stage, dict) or not isinstance(
+        analyze_stage.get("quality_gate_passed"), bool
+    ):
+        errors.append("分析阶段缺少质量门禁状态")
+    elif quality_state_valid and analyze_stage["quality_gate_passed"] != quality_gate_passed:
+        errors.append("分析阶段与质量报告的门禁状态不一致")
+    elif quality_state_valid:
+        verified_checks.append("quality_gate_consistency")
     if require_quality_pass and not quality_gate_passed:
         errors.append("质量门禁未通过")
     return {
@@ -199,6 +273,7 @@ def verify_run_manifest(
         "status": status,
         "quality_gate_passed": quality_gate_passed,
         "verified_artifacts": sorted(verified_artifacts),
+        "verified_checks": sorted(verified_checks),
         "warnings": warnings,
         "errors": errors,
     }

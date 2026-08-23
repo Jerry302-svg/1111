@@ -267,6 +267,50 @@ class MediaPipelineTest(unittest.TestCase):
             verification = pipeline.verify_run_manifest(outputs["manifest"])
             self.assertTrue(verification["passed"])
             self.assertTrue(verification["quality_gate_passed"])
+            self.assertTrue(
+                {
+                    "parameter_hash",
+                    "stage_parameter_hashes",
+                    "run_parameters",
+                    "item_counts",
+                    "quality_gate_consistency",
+                }
+                <= set(verification["verified_checks"])
+            )
+
+            manifest_path = Path(outputs["manifest"])
+            original_manifest = manifest_path.read_text(encoding="utf-8")
+            changed_manifest = json.loads(original_manifest)
+            changed_manifest["parameters"]["top_n"] = 99
+            manifest_path.write_text(json.dumps(changed_manifest), encoding="utf-8")
+            verification = pipeline.verify_run_manifest(manifest_path)
+            self.assertFalse(verification["passed"])
+            self.assertIn("总参数指纹不匹配", verification["errors"])
+            self.assertIn("顶层 top_n 与 parameters 不一致", verification["errors"])
+
+            changed_manifest = json.loads(original_manifest)
+            changed_manifest["items"].pop()
+            changed_manifest["stages"]["analyze"]["quality_gate_passed"] = False
+            manifest_path.write_text(json.dumps(changed_manifest), encoding="utf-8")
+            verification = pipeline.verify_run_manifest(manifest_path)
+            self.assertFalse(verification["passed"])
+            self.assertTrue(any("产物条目数不匹配" in error for error in verification["errors"]))
+            self.assertIn("分析阶段与质量报告的门禁状态不一致", verification["errors"])
+            manifest_path.write_text(original_manifest, encoding="utf-8")
+
+            quality_path = Path(outputs["quality"])
+            original_quality = quality_path.read_text(encoding="utf-8")
+            quality_path.write_text(json.dumps({"passed": "false"}), encoding="utf-8")
+            changed_manifest = json.loads(original_manifest)
+            changed_manifest["artifact_hashes"]["style_quality"] = pipeline._file_hash(
+                quality_path
+            )
+            manifest_path.write_text(json.dumps(changed_manifest), encoding="utf-8")
+            verification = pipeline.verify_run_manifest(manifest_path)
+            self.assertFalse(verification["passed"])
+            self.assertIn("质量报告缺少布尔 passed 状态", verification["errors"])
+            quality_path.write_text(original_quality, encoding="utf-8")
+            manifest_path.write_text(original_manifest, encoding="utf-8")
 
             Path(outputs["report"]).write_text("tampered", encoding="utf-8")
             verification = pipeline.verify_run_manifest(outputs["manifest"])

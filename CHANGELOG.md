@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.8.0] - 2026-08-23
+
+### Changed
+
+- `verify-run` now validates total and stage parameter fingerprints, duplicated run parameters, artifact item counts, and quality-gate consistency in addition to file hashes.
+- Verification output lists the semantic checks that passed, making release acceptance easier to audit.
+
 ## [0.7.0] - 2026-08-11
 
 ### Added

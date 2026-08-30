@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Dict, Iterable
 
+from .io_utils import atomic_write_text
+
 
 DOUYIN_DOMAINS = ("douyin.com", "iesdouyin.com", "amemv.com")
 
@@ -56,5 +58,4 @@ def write_netscape_cookie_file(
         if not domain or not name:
             continue
         lines.append("\t".join([domain, include_subdomains, path, secure, expires, name, value]))
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return str(target)
+    return atomic_write_text("\n".join(lines) + "\n", target)

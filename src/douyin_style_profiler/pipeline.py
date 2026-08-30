@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
 from .analyzer import analyze_video_items
 from .collector import collect_profile_topn, load_video_items, save_video_items
+from .io_utils import atomic_write_json
 from .llm import LLMClient
 from .media import collect_and_download_profile, download_video_items, transcribe_video_items
 from .quality import evaluate_style_profile
@@ -55,15 +56,7 @@ STAGE_PARAMETER_KEYS = {
 
 
 def write_transcripts(items: Iterable[VideoItem], path: str | Path) -> str:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(f"{target.suffix}.tmp")
-    temp.write_text(
-        json.dumps([item.to_dict() for item in items], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    temp.replace(target)
-    return str(target)
+    return atomic_write_json([item.to_dict() for item in items], path)
 
 
 def write_run_manifest(
@@ -100,10 +93,7 @@ def write_run_manifest(
             if (Path(root) / filename).exists()
         },
     }
-    temp = target.with_suffix(f"{target.suffix}.tmp")
-    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(target)
-    return str(target)
+    return atomic_write_json(payload, target)
 
 
 def _parameter_hash(parameters: Dict[str, Any]) -> str:

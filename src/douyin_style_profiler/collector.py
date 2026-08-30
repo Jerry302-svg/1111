@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Awaitable, Callable, List
 
+from .io_utils import atomic_write_json
 from .schemas import VideoItem
 
 
@@ -97,13 +98,7 @@ async def collect_profile_topn(
 
 
 def save_video_items(items: List[VideoItem], path: str | Path) -> str:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps([item.to_dict() for item in items], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return str(target)
+    return atomic_write_json([item.to_dict() for item in items], path)
 
 
 def load_video_items(path: str | Path) -> List[VideoItem]:

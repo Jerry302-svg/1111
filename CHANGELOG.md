@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.9.0] - 2026-08-30
+
+### Changed
+
+- JSON, transcript, manifest, analysis-cache, report, redacted-export, and cookie writes now use unique same-directory temporary files.
+- Concurrent writers no longer share a fixed `.tmp` path, and failed replacements clean up their temporary files without disturbing the last complete artifact.
+
 ## [0.8.0] - 2026-08-23
 
 ### Changed

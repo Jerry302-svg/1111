@@ -3,9 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict
 
-from .schemas import StyleProfile
+from .io_utils import atomic_write_text
 from .privacy import sanitize_profile_payload
 from .quality import evaluate_style_profile
+from .schemas import StyleProfile
 
 
 SECTION_TITLES = [
@@ -199,12 +200,12 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_expor
     report_md = target / "style_report.md"
     prompt_txt = target / "style_prompt.txt"
     quality_json = target / "style_quality.json"
-    _write_text_atomic(profile_json, json.dumps(profile.to_dict(), ensure_ascii=False, indent=2))
-    _write_text_atomic(report_md, render_markdown_report(profile))
-    _write_text_atomic(prompt_txt, render_style_prompt(profile))
-    _write_text_atomic(
-        quality_json,
+    atomic_write_text(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2), profile_json)
+    atomic_write_text(render_markdown_report(profile), report_md)
+    atomic_write_text(render_style_prompt(profile), prompt_txt)
+    atomic_write_text(
         json.dumps(evaluate_style_profile(profile.to_dict()), ensure_ascii=False, indent=2),
+        quality_json,
     )
     outputs = {
         "style_profile": str(profile_json),
@@ -217,17 +218,11 @@ def write_outputs(profile: StyleProfile, output_dir: str | Path, *, redact_expor
         safe_profile = StyleProfile(**safe_payload)
         safe_json = target / "style_profile.share.json"
         safe_report = target / "style_report.share.md"
-        _write_text_atomic(safe_json, json.dumps(safe_payload, ensure_ascii=False, indent=2))
-        _write_text_atomic(safe_report, render_markdown_report(safe_profile))
+        atomic_write_text(json.dumps(safe_payload, ensure_ascii=False, indent=2), safe_json)
+        atomic_write_text(render_markdown_report(safe_profile), safe_report)
         outputs["share_profile"] = str(safe_json)
         outputs["share_report"] = str(safe_report)
     return outputs
-
-
-def _write_text_atomic(path: Path, content: str) -> None:
-    temp = path.with_suffix(f"{path.suffix}.tmp")
-    temp.write_text(content, encoding="utf-8")
-    temp.replace(path)
 
 
 def _format_timestamp_range(start_ms: Any, end_ms: Any) -> str:

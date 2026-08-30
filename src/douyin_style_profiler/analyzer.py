@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from .io_utils import atomic_write_json
 from .llm import LLMClient
 from .schemas import STYLE_MODULE_KEYS, StyleProfile, VideoItem
 from .templates import build_script_templates
@@ -446,10 +447,7 @@ def _read_cache(path: Path | None) -> Dict[str, Any]:
 
 
 def _write_cache(path: Path, value: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(f"{path.suffix}.tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+    atomic_write_json(value, path)
 
 
 def _cached_observation_is_valid(value: Dict[str, Any], sample: Dict[str, Any]) -> bool:
